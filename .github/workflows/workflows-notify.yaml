@@ -98,6 +98,7 @@ jobs:
             ga-common                 | keeplive              | Actions Keepalive
           WORKFLOWS_GITEA: |
             ga-common                 | claude-review         | Claude Review
+                                      | claude-review-sweep   | Claude Review Sweep
                                       | renovate              | Renovate
                                       | weekly-review         | Weekly Review
                                       | bugzilla-triage       | Bugzilla Triage

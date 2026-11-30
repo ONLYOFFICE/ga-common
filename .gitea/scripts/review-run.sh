@@ -40,6 +40,23 @@ gitea_api_json() { _gitea_raw 0 "$1" -H "Content-Type: application/json" "${@:2}
 
 # Ends the manual-only notice line that post_review_and_set_status appends to the review comment.
 MANUAL_ONLY_MARKER="<!-- Claude-Review-Manual-Only -->"
+# review-sweep-run.sh stamps this, followed by the PR head SHA and " -->", on a comment whose review it re-dispatched.
+RETRIED_MARKER_PREFIX="<!-- Claude-Review-Retried:"
+# Text of the working placeholder; a comment that still shows it after its run ended belongs to a lost run.
+WORKING_PLACEHOLDER_TEXT="Analyzing Pull Request..."
+
+# Marker lines the working placeholder must carry over from the comment it replaces, one per line.
+# Arguments: body of the last completed review comment, body of the tracked comment.
+# The last reviewed SHA and the state blob keep the next round incremental with its open findings if this run is lost with
+# its runner and never replaces the placeholder (confirmed live: about 20 such runs in Sept-Nov 2026, each one dropped the
+# PR's open findings). The sweep's retried marker stops a re-dispatched run that is lost as well from being re-dispatched again.
+working_comment_markers() {
+  local done_body="$1" tracked_body="$2"
+  grep -E '^<!-- claude-review-state:[A-Za-z0-9+/=]+ -->$' <<< "$done_body" | tail -1 || true
+  # Always a Claude-Review line: the retried marker alone does not contain "<!-- Claude-Review:", so the comment would no longer be found.
+  grep -E '^<!-- Claude-Review:[a-f0-9]+ -->$' <<< "$done_body" | tail -1 || echo "<!-- Claude-Review: -->"
+  grep -E "^${RETRIED_MARKER_PREFIX}[a-f0-9]+ -->\$" <<< "$tracked_body" | tail -1 || true
+}
 
 _run_url() { echo "https://$GITEA_HOST/${WORKFLOW_REPO:-$ORG_NAME/ga-common}/actions/runs/$GITHUB_RUN_ID"; }
 
@@ -56,17 +73,18 @@ fetch_all_comments() {
   echo "$all"
 }
 
+# Arguments: repo, PR number, tracked comment id, quoted previous review file, marker lines to keep (see working_comment_markers).
 post_working_comment() {
-  local repo="$1" pr="$2" comment_id="${3:-}" previous_review_file="${4:-}"
+  local repo="$1" pr="$2" comment_id="${3:-}" previous_review_file="${4:-}" keep_markers="${5:-}"
   local body
   body="**Claude Code Review** • [View run →]($(_run_url))
 
-<img src=\"https://raw.githubusercontent.com/markwylde/claude-code-gitea-action/refs/heads/gitea/assets/spinner.gif\" width=\"20\" align=\"absmiddle\" /> Analyzing Pull Request..."
+<img src=\"https://raw.githubusercontent.com/markwylde/claude-code-gitea-action/refs/heads/gitea/assets/spinner.gif\" width=\"20\" align=\"absmiddle\" /> $WORKING_PLACEHOLDER_TEXT"
   # Skip the wrap if the previous comment is itself a stuck spinner (a run that crashed before
   # ever reaching post_review_and_set_status to replace it) - otherwise each such crash nests
   # another "Previous review" wrapper inside the last one, forever.
   if [ -n "$previous_review_file" ] && [ -f "$previous_review_file" ] \
-     && ! grep -q 'Analyzing Pull Request\.\.\.' "$previous_review_file"; then
+     && ! grep -qF "$WORKING_PLACEHOLDER_TEXT" "$previous_review_file"; then
     local prev_verdict=""
     grep -q "✅ APPROVE" "$previous_review_file" && prev_verdict=" - ✅ APPROVE"
     grep -q "❌ BLOCKED" "$previous_review_file" && prev_verdict=" - ❌ BLOCKED"
@@ -80,7 +98,7 @@ $(cat "$previous_review_file")
 
 </details>"
   fi
-  local payload; payload=$(printf '%s\n\n<!-- Claude-Review: -->' "$body" | jq -Rs .)
+  local payload; payload=$(printf '%s\n\n%s' "$body" "${keep_markers:-<!-- Claude-Review: -->}" | jq -Rs .)
   # id + updated_at (tab-separated) - the caller persists updated_at so post_review_and_set_status
   # can later detect whether anything else touched this comment before it posts the real result.
   local resp
@@ -499,7 +517,9 @@ prepare_review_context() {
   if [ -n "$REVIEW_COMMENT_ID" ] && [ "${FORCE_REVIEW:-false}" != "true" ]; then
     local EXISTING_BODY
     EXISTING_BODY=$(gitea_api "$REPO_PATH/issues/comments/$REVIEW_COMMENT_ID" 2>/dev/null | jq -r '.body // empty')
-    if grep -qF "<!-- Claude-Review:${PR_SHA} -->" <<< "$EXISTING_BODY" && grep -q '<!-- claude-review-state:' <<< "$EXISTING_BODY"; then
+    # A placeholder carries the last review's markers too (working_comment_markers), so it never counts as a result.
+    if grep -qF "<!-- Claude-Review:${PR_SHA} -->" <<< "$EXISTING_BODY" && grep -q '<!-- claude-review-state:' <<< "$EXISTING_BODY" \
+       && ! grep -qF "$WORKING_PLACEHOLDER_TEXT" <<< "$EXISTING_BODY"; then
       echo "A concurrent duplicate run already posted a completed result for $PR_SHA — skipping"
       echo "skip=true" >> "${GITHUB_OUTPUT:-/dev/null}"
       return 0
@@ -509,7 +529,8 @@ prepare_review_context() {
   set_commit_status "$REPO_PATH" "$PR_SHA" "pending" "In progress"
 
   local WORKING_RESULT WORKING_ID WORKING_UPDATED_AT
-  WORKING_RESULT=$(post_working_comment "$REPO_PATH" "$PR_NUMBER" "$REVIEW_COMMENT_ID" "repo/previous-claude-output.md") \
+  WORKING_RESULT=$(post_working_comment "$REPO_PATH" "$PR_NUMBER" "$REVIEW_COMMENT_ID" "repo/previous-claude-output.md" \
+                     "$(working_comment_markers "$PREVIOUS_REVIEW" "$PREVIOUS_REVIEW_ANY")") \
     || { echo "::warning::Failed to post working comment"; WORKING_RESULT=""; }
   WORKING_ID=$(cut -f1 <<< "$WORKING_RESULT")
   WORKING_UPDATED_AT=$(cut -f2 <<< "$WORKING_RESULT")
@@ -802,7 +823,10 @@ post_review_and_set_status() {
       # racing to be the one left holding nothing (confirmed live: exactly this left a PR's
       # comment stuck on a spinner indefinitely, discarding a genuinely completed review for no
       # benefit - the run that "won" the placeholder slot never came back to finish it).
-      if jq -r '.body // empty' <<< "$CURRENT_COMMENT" | grep -q '<!-- claude-review-state:'; then
+      # A placeholder carries the last review's state blob too (working_comment_markers), so it never counts as a result.
+      local CURRENT_BODY
+      CURRENT_BODY=$(jq -r '.body // empty' <<< "$CURRENT_COMMENT")
+      if grep -q '<!-- claude-review-state:' <<< "$CURRENT_BODY" && ! grep -qF "$WORKING_PLACEHOLDER_TEXT" <<< "$CURRENT_BODY"; then
         echo "::warning::Comment #$REVIEW_COMMENT_ID already has a completed result from another run — discarding this one instead of overwriting it"
         return 0
       fi

@@ -1,0 +1,56 @@
+name: Claude Review Sweep
+
+# Cleans up after Claude review runs the runner lost mid-job (comment stuck on "Analyzing Pull Request...", status
+# stuck on pending, no failure notice): see .gitea/scripts/review-sweep-run.sh. Its own failures show up in the daily
+# health digest (workflows-notify.yaml).
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+    inputs:
+      lookback_hours:
+        description: 'How far back to look for lost review runs (hours)'
+        required: false
+        type: string
+        default: '6'
+      dry_run:
+        description: 'Only report the lost runs, change nothing'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: Claude-Review-Sweep
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GITEA_HOST: ${{ secrets.CI_GITEA_HOST }}
+    steps:
+      - name: Checkout ga-common
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          GITEA_TOKEN: ${{ secrets.PAT_GITEA_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config --global credential.helper '!f(){ echo "username=oauth2"; echo "password=$GITEA_TOKEN"; }; f'
+          git clone "https://$GITEA_HOST/$GITHUB_REPOSITORY" --depth=1 --branch "$REF_NAME" .
+
+      - name: Sweep lost review runs
+        env:
+          GITEA_TOKEN: ${{ secrets.PAT_GITEA_TOKEN }}
+          # The account behind PAT_GITEA_TOKEN: only its placeholder comments are acted on (no GET /user, which needs the read:user scope).
+          REVIEW_BOT_LOGIN: ${{ vars.REVIEW_BOT_LOGIN }}
+          # A scheduled run has no inputs: the empty values fall back to the defaults in the script.
+          SWEEP_LOOKBACK_HOURS: ${{ inputs.lookback_hours }}
+          SWEEP_DRY_RUN: ${{ inputs.dry_run }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          set -euo pipefail
+          [[ "${SWEEP_LOOKBACK_HOURS:-}" =~ ^[0-9]*$ ]] || { echo "::error::lookback_hours must be a whole number"; exit 1; }
+          export SWEEP_LOOKBACK_HOURS="${SWEEP_LOOKBACK_HOURS:-6}" SWEEP_DRY_RUN="${SWEEP_DRY_RUN:-false}"
+          bash .gitea/scripts/review-sweep-run.sh sweep
