@@ -115,10 +115,11 @@ trim() {
 
 html_escape() {
   local VALUE="${1:-}"
-  VALUE="${VALUE//&/&amp;}"
-  VALUE="${VALUE//</&lt;}"
-  VALUE="${VALUE//>/&gt;}"
-  VALUE="${VALUE//\"/&quot;}"
+  # Quoted replacements: since bash 5.2 an unquoted & in the replacement stands for the matched text.
+  VALUE="${VALUE//&/"&amp;"}"
+  VALUE="${VALUE//</"&lt;"}"
+  VALUE="${VALUE//>/"&gt;"}"
+  VALUE="${VALUE//\"/"&quot;"}"
   printf '%s' "$VALUE"
 }
 
@@ -378,6 +379,65 @@ build_workflows_report() {
   [[ -n "$BUILDERS_BLOCK" ]] && printf '%s' "$BUILDERS_BLOCK"
   # An empty block makes the test above fail; the caller runs under bash -e, so the report must not end with that status
   return 0
+}
+
+# Newest Trivy result per branch in the last 24 hours, read from the annotations of the "Scan" jobs of the GitHub
+# workflows in $TRIVY_SCANS ("repo | workflow | label"). Format written by DocSpace-buildtools trivy-scan.yml, keep in sync:
+# title "Trivy <tag> (<branch>)", message "<image>: <n>C/<n>H[/<n>S] | <image>: ok | <image>: err | ...".
+# Only counts are public there, so only counts are sent, summed per branch. Prints one HTML message, or nothing when no scan ran.
+render_trivy_scans() {
+  local AUTH="Authorization: Bearer $GITHUB_TOKEN" REPO WF LABEL LAST_REPO="" BODY="" RUNS RUN_ID JOBS JOB
+  local LINES ICON NAME URL DETAILS HEADER CLEAN
+  while IFS='|' read -r REPO WF LABEL; do
+    REPO="$(trim "$REPO")"; WF="$(trim "$WF")"; LABEL="$(trim "$LABEL")"
+    [[ -z "$WF" ]] && continue
+    [[ -n "$REPO" ]] && LAST_REPO="$REPO" || REPO="$LAST_REPO"; [[ -z "$REPO" ]] && continue
+    [[ "$WF" != *.* ]] && WF="$WF.yml"
+    local API="https://api.github.com/repos/${GITHUB_ORG}/${REPO}" SCAN_FILE; SCAN_FILE="$(mktemp)"
+    HEADER="🛡 <b>Trivy</b> · $(html_escape "${LABEL:-$REPO}")"
+    if ! RUNS="$(curl -fsS --retry 3 --retry-delay 1 -H "$AUTH" "$API/actions/workflows/$WF/runs?per_page=100&status=completed&created=%3E%3D$T24")"; then
+      BODY+="${HEADER}: ⚪️ GitHub API unreadable\n\n"; rm -f "$SCAN_FILE"; continue
+    fi
+    for RUN_ID in $(jq -r '.workflow_runs[]?.id' <<< "$RUNS"); do
+      JOBS="$(curl -fsS --retry 3 --retry-delay 1 -H "$AUTH" "$API/actions/runs/$RUN_ID/jobs?per_page=100")" || continue
+      # The scan job is "Scan <tag>" in trivy-scan.yml, "<caller> / Scan <tag>" when another workflow calls it.
+      for JOB in $(jq -r '.jobs[]? | select(.conclusion != "skipped" and (.name | test("(^|/ )Scan( |$)"))) | "\(.id)|\(.html_url)|\(.completed_at)"' <<< "$JOBS"); do
+        curl -fsS --retry 3 --retry-delay 1 -H "$AUTH" "$API/check-runs/${JOB%%|*}/annotations" \
+          | jq -c --arg url "$(cut -d'|' -f2 <<< "$JOB")" --arg done "${JOB##*|}" \
+              '.[]? | select(.title // "" | startswith("Trivy ")) | {title, message, url: $url, done: $done}' >> "$SCAN_FILE" || true
+      done
+    done
+    # One row per branch, newest scan wins, worst first: icon, branch, job URL, counts summed over the images plus failed images.
+    LINES="$(jq -sr '[
+      map(. + ((.title | capture("^Trivy (?<tag>\\S+)( \\((?<branch>.+)\\))?$")) // {tag: .title, branch: null}))
+      | map(.branch //= .tag) | group_by(.branch) | map(max_by(.done))[]
+      | (.message | split(" | ") | map(capture("^(?<image>[^:]+): (?<value>.+)$"))) as $images
+      | [$images[] | select(.value == "err") | "\(.image) err"] as $errors
+      | [$images[] | .value | capture("^(?<c>[0-9]+)C/(?<h>[0-9]+)H(/(?<s>[0-9]+)S)?$")] as $counts
+      | ($counts | map(.c | tonumber) | add // 0) as $critical
+      | ($counts | map(.h | tonumber) | add // 0) as $high
+      | ($counts | map(.s // "0" | tonumber) | add // 0) as $secrets
+      | ([if $critical > 0 then "\($critical)C" else empty end, if $high > 0 then "\($high)H" else empty end,
+          if $secrets > 0 then "\($secrets)S" else empty end] | join("/")) as $sum
+      | (if ($errors | length) > 0 then [1, "⚠️"] elif $critical > 0 then [0, "🔴"] elif $high + $secrets > 0 then [2, "🟠"] else [3, "🟢"] end) as $state
+      | {rank: $state[0], row: [$state[1], .branch, .url, ([$sum | select(. != "")] + $errors | join(", "))]}
+      ] | sort_by(.rank, .row[1])[] | .row | @tsv' "$SCAN_FILE" 2>/dev/null || true)"
+    rm -f "$SCAN_FILE"
+    [[ -z "$LINES" ]] && continue
+    BODY+="${HEADER} · <a href=\"https://github.com/${GITHUB_ORG}/${REPO}/security/code-scanning?query=is%3Aopen+tool%3ATrivy\">code scanning</a>\n"
+    CLEAN=""
+    while IFS=$'\t' read -r ICON NAME URL DETAILS; do
+      if [[ "$ICON" == "🟢" ]]; then
+        CLEAN+="${CLEAN:+, }<a href=\"$(html_escape "$URL")\">$(html_escape "$NAME")</a>"
+      else
+        BODY+="$ICON <a href=\"$(html_escape "$URL")\">$(html_escape "$NAME")</a>: $(html_escape "$DETAILS")\n"
+      fi
+    done <<< "$LINES"
+    [[ -n "$CLEAN" ]] && BODY+="🟢 ${CLEAN}\n"
+    BODY+="\n"
+  done <<< "${TRIVY_SCANS:-}"
+  [[ -z "$BODY" ]] && return 0
+  printf '%b' "${BODY%\\n\\n}"
 }
 
 # Start of the window shared by the Claude Review and AI pipelines digests ($CLAUDE_REVIEW_PERIOD).
