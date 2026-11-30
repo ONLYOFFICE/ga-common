@@ -709,13 +709,51 @@ post_review_and_set_status() {
   fi
 
   # fallback when Claude or the renderer produced no valid output
-  local IS_FALLBACK=false
+  local IS_FALLBACK=false FAIL_REASON=""
   if [ ! -s claude-output.md ] || ! grep -q "<details>" claude-output.md 2>/dev/null; then
     IS_FALLBACK=true
     local push_hint=' or push a new commit'
     [ "${MANUAL_ONLY:-false}" = "true" ] && push_hint=''
-    { printf '**Review error** — could not complete. See the [workflow run](%s) for details.' "$(_run_url)"
-      printf '\n\nTo retry, comment `/review` (PR author only)%s. If it keeps failing, write to @evgeniy-antonyuk.' "$push_hint"
+    local retry="comment \`/review\` (PR author only)$push_hint"
+    local contact="If it keeps failing, write to @evgeniy-antonyuk."
+    # Written by run_claude_review / summarize_claude_review; absent when the run failed before or outside the session.
+    local FAIL_KIND FAIL_WHAT FAIL_NEXT
+    FAIL_KIND=$(cat review-failure-kind.txt 2>/dev/null || true)
+    case "$FAIL_KIND" in
+      refused)
+        FAIL_WHAT='the Claude API declined this review: its safety filters flagged the request ("safeguards flagged this message"). This is a known false positive on security-related changes, not a problem found in the PR.'
+        FAIL_NEXT="The filter is not deterministic: to retry, $retry. If it keeps failing, merge without the Claude review or write to @evgeniy-antonyuk."
+        FAIL_REASON="the Claude API safeguards declined the review" ;;
+      quota)
+        # Only the fixed-format date is taken from the API answer, never free text.
+        local until_when
+        until_when=$(jq -r '.result // empty' claude-output/claude-output.json 2>/dev/null \
+          | grep -oE 'regain access on [0-9]{4}-[0-9]{2}-[0-9]{2}( at [0-9]{2}:[0-9]{2} UTC)?' | head -1 | sed 's/^regain access on / until /' || true)
+        FAIL_WHAT="the Anthropic API key used for this repository has reached its usage limit${until_when}. Every review with this key fails until then, so a retry now will not help; the maintainers have been alerted."
+        FAIL_NEXT="Once the limit is lifted, to retry, $retry."
+        FAIL_REASON="API usage limit of the key reached${until_when} - every review with it fails until then" ;;
+      timeout)
+        FAIL_WHAT="the review did not finish within its time limit, which usually means a very large PR."
+        FAIL_NEXT="A retry may still finish: to retry, $retry. If it keeps timing out, split the PR or write to @evgeniy-antonyuk."
+        FAIL_REASON="the review hit the CLI timeout" ;;
+      budget)
+        FAIL_WHAT="the review used up its cost limit before it finished, which usually means a very large PR."
+        FAIL_NEXT="A retry with the same limit is unlikely to finish: write to @evgeniy-antonyuk to run it with a higher limit, or split the PR."
+        FAIL_REASON="the review hit the max_budget_usd limit" ;;
+      schema)
+        FAIL_WHAT="the model did not return a valid review result."
+        FAIL_NEXT="This is usually a one-off: to retry, $retry. $contact"
+        FAIL_REASON="the model returned no valid review result" ;;
+      transient)
+        FAIL_WHAT="the Claude API returned a temporary error (overload, rate limit or a dropped connection)."
+        FAIL_NEXT="To retry, $retry. $contact"
+        FAIL_REASON="temporary Claude API error" ;;
+      *)
+        FAIL_WHAT="could not complete."
+        FAIL_NEXT="To retry, $retry. $contact" ;;
+    esac
+    { printf '**Review error** — %s See the [workflow run](%s) for details.' "$FAIL_WHAT" "$(_run_url)"
+      printf '\n\n%s' "$FAIL_NEXT"
       # Skip the wrap if the previous comment is itself an error fallback - otherwise consecutive
       # failures nest a "Previous review" wrapper inside a "Previous review" wrapper each time.
       if [ -f repo/previous-claude-output.md ] && ! grep -q '^\*\*Review error\*\*' repo/previous-claude-output.md; then
@@ -789,7 +827,11 @@ post_review_and_set_status() {
     # pipeline-failure.txt is read by the last step of the workflow, Notify on failure, which
     # cannot source anything from here: it has to work when the failure happened before the
     # checkout. The name is spelled out in both places on purpose.
-    echo "posted a Review error fallback instead of a review" > pipeline-failure.txt
+    if [ -n "$FAIL_REASON" ]; then
+      echo "$FAIL_REASON, posted a Review error fallback" > pipeline-failure.txt
+    else
+      echo "posted a Review error fallback instead of a review" > pipeline-failure.txt
+    fi
   fi
 
   # derive commit status from job result + review verdict
@@ -940,15 +982,35 @@ EOF
   docker exec "$SANDBOX_NAME" chown node:node /home/node/.claude.json
 }
 
-# Runs claude -p unprivileged, pulls /output out (docker cp fallback if not bind-mounted), validates the result; returns non-zero (after an ::error::) on failure.
-run_claude_review() {
-  local rc=0
-  # Single attempt: --max-budget-usd bounds cost, REVIEW_CLI_TIMEOUT below bounds wall-clock, and
-  # --debug-file is uploaded by the next step for post-mortem.
+# Sorts a failed session into one word that post_review_and_set_status turns into the comment text and alert reason.
+# Arguments: exit code, the CLI's .subtype, the CLI's .result text. The order matters: a usage-limit answer is also an "API Error: 400".
+classify_review_failure() {
+  local rc="$1" subtype="$2" result="$3"
+  if [ "$rc" -eq 124 ]; then
+    echo timeout
+  elif [ "$subtype" = "error_max_budget_usd" ]; then
+    echo budget
+  elif [ "$subtype" = "error_max_structured_output_retries" ]; then
+    echo schema
+  elif grep -qiE 'safeguards (have )?flagged|violates? (our|the) usage polic' <<< "$result"; then
+    echo refused
+  elif grep -qiE 'specified API usage limits|credit balance is too low' <<< "$result"; then
+    echo quota
+  elif grep -qiE 'API Error: (429|5[0-9]{2})|overloaded|rate.limit|Stream idle timeout|Connection error|ECONNRESET|socket hang up' <<< "$result"; then
+    echo transient
+  else
+    echo unknown
+  fi
+}
+
+# One claude -p session in the sandbox. Arguments: CLI timeout in seconds, budget in USD. Returns the session's exit code.
+run_claude_attempt() {
+  local time_limit="$1" budget="$2" rc=0
+  # --max-budget-usd bounds cost, the timeout bounds wall-clock, and --debug-file is uploaded by the next step for post-mortem.
   # --disallowedTools Task: full access is a sandbox-safety call, not a cost one - a spawned subagent
   # starts with a fresh context instead of reusing the cheap cached one, and this trades money for wall-clock
   # (confirmed live: a 2-level-deep subagent fork drove one review's cost to $4.70 vs. the usual $0.15-0.30).
-  docker exec --user node -w /workspace -e REVIEW_CLI_TIMEOUT "$SANDBOX_NAME" bash -c '
+  docker exec --user node -w /workspace -e "REVIEW_CLI_TIMEOUT=$time_limit" -e "CLAUDE_MAX_BUDGET_USD=$budget" "$SANDBOX_NAME" bash -c '
     set -euo pipefail
     # timeout inside the container, mirroring triage-run.sh: without it a hung session sits
     # there until the job timeout kills the whole runner, and that kill takes the step log and
@@ -974,7 +1036,7 @@ run_claude_review() {
   trap 'docker stop -t 5 "$SANDBOX_NAME" > /dev/null 2>&1 || true' TERM INT
   wait "$REVIEW_PID" || rc=$?
   if [ "${rc:-0}" -eq 124 ]; then
-    echo "::error::Review hit the ${REVIEW_CLI_TIMEOUT:-900}s CLI timeout - raise REVIEW_CLI_TIMEOUT or lower the effort"
+    echo "::error::Review hit the ${time_limit}s CLI timeout - raise REVIEW_CLI_TIMEOUT or lower the effort"
   fi
   trap 'exit 143' TERM; trap 'exit 130' INT
   # If /output was bind-mounted from $HOST_OUTPUT_DIR, both sides already see the same files - no docker cp needed.
@@ -983,18 +1045,53 @@ run_claude_review() {
     docker cp "$SANDBOX_NAME":/output/claude-debug.log ./claude-output/claude-debug.log 2>/dev/null || true
   fi
   [ -s claude-output/claude-output.json ] || echo '{}' > claude-output/claude-output.json
+  return "$rc"
+}
 
-  if [ "$rc" -ne 0 ] || ! jq -e '.is_error == false and ((.result // "") | length > 0)' claude-output/claude-output.json > /dev/null 2>&1; then
-    local subtype oom
+# Runs the review session, validates the result; returns non-zero (after an ::error::) on failure and leaves the failure
+# kind (see classify_review_failure) in review-failure-kind.txt for post_review_and_set_status.
+# One retry, only after a temporary API error, and only within what is left of REVIEW_CLI_TIMEOUT and the budget,
+# so the step's wall-clock and cost bounds stay the same as for a single attempt.
+run_claude_review() {
+  local time_left="${REVIEW_CLI_TIMEOUT:-900}" budget_left="$CLAUDE_MAX_BUDGET_USD"
+  local attempt=1 rc started subtype oom result cost kind
+  while true; do
+    started=$(date +%s)
+    rc=0
+    run_claude_attempt "$time_left" "$budget_left" || rc=$?
+    if [ "$rc" -eq 0 ] && jq -e '.is_error == false and ((.result // "") | length > 0)' claude-output/claude-output.json > /dev/null 2>&1; then
+      rm -f review-failure-kind.txt
+      return 0
+    fi
     subtype=$(jq -r '.subtype // "unknown"' claude-output/claude-output.json 2>/dev/null || echo "unparsable")
     # rc 137 = SIGKILL (128+9) - the OOM killer, or (before per-run names) another job's cleanup; the sandbox is still alive here (cleanup_sandbox runs on the caller's EXIT trap, after this returns).
     oom=$(docker inspect "$SANDBOX_NAME" --format '{{.State.OOMKilled}}' 2>/dev/null || echo "unknown")
     echo "::error::Review failed (exit $rc, subtype: $subtype, OOMKilled: $oom)"
+    cost=$(jq -r '.total_cost_usd // 0 | (. * 1000 | round) / 1000' claude-output/claude-output.json 2>/dev/null || echo 0)
     # A failed session is still paid for; notify-workflows.sh sums this line into the AI pipelines digest - keep the wording in sync.
-    echo "Session cost: \$$(jq -r '.total_cost_usd // 0 | (. * 1000 | round) / 1000' claude-output/claude-output.json 2>/dev/null || echo '?')"
-    echo "Result excerpt: $(jq -r '.result // empty' claude-output/claude-output.json 2>/dev/null | head -c 300 || true)"
+    echo "Session cost: \$$cost"
+    result=$(jq -r '.result // empty' claude-output/claude-output.json 2>/dev/null || true)
+    echo "Result excerpt: $(head -c 300 <<< "$result")"
+    kind=$(classify_review_failure "$rc" "$subtype" "$result")
+    echo "Failure kind: $kind"
+
+    if [ "$attempt" -eq 1 ] && [ "$kind" = "transient" ]; then
+      time_left=$(( time_left - ($(date +%s) - started) - 30 ))
+      budget_left=$(awk -v total="$budget_left" -v spent="$cost" 'BEGIN { printf "%.2f", total - spent }')
+      if [ "$time_left" -ge 300 ] && awk -v left="$budget_left" 'BEGIN { exit !(left >= 1) }'; then
+        echo "::warning::Temporary Claude API error - retrying once in 30s with ${time_left}s and \$$budget_left left"
+        # Keep the first session's debug log apart, the retry writes its own.
+        docker exec "$SANDBOX_NAME" mv /output/claude-debug.log /output/claude-debug-attempt1.log 2>/dev/null || true
+        [ -n "$HOST_OUTPUT_DIR" ] || docker cp "$SANDBOX_NAME":/output/claude-debug-attempt1.log ./claude-output/ 2>/dev/null || true
+        sleep 30
+        attempt=2
+        continue
+      fi
+      echo "Not retrying: ${time_left}s and \$$budget_left left"
+    fi
+    echo "$kind" > review-failure-kind.txt
     return 1
-  fi
+  done
 }
 
 # Extracts+validates the model's fenced JSON into claude-structured.json (best-effort - post_review_and_set_status has its own fallback) and echoes a one-line summary.
@@ -1002,6 +1099,7 @@ summarize_claude_review() {
   jq -r '.result' claude-output/claude-output.json | python3 .gitea/scripts/common.py extract-json > claude-structured.json || {
     echo "::warning::Could not extract a valid review JSON from the model's response — posting fallback"
     echo "Result tail: $(jq -r '.result // empty' claude-output/claude-output.json 2>/dev/null | tail -c 500 || true)"
+    echo schema > review-failure-kind.txt
   }
   local STATS FINDINGS COST USAGE
   STATS=$(jq -r '"\(.num_turns // "?") turns / \((.duration_ms // 0) / 1000 | round)s"' claude-output/claude-output.json)
