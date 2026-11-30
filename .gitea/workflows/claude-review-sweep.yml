@@ -1,4 +1,6 @@
 name: Claude Review Sweep
+# Without it every run is titled with the last commit's subject; a manual run also shows its window and a dry run.
+run-name: "${{ github.event_name == 'schedule' && 'Sweep lost review runs' || format('Sweep lost review runs • {0}h{1}', inputs.lookback_hours, format('{0}', inputs.dry_run) == 'true' && ' • dry run' || '') }}"
 
 # Cleans up after Claude review runs the runner lost mid-job (comment stuck on "Analyzing Pull Request...", status
 # stuck on pending, no failure notice): see .gitea/scripts/review-sweep-run.sh. Its own failures show up in the daily
