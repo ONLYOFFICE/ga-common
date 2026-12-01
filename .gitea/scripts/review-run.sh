@@ -3,7 +3,7 @@
 #
 #   review-run.sh prepare        resolve the PR, fetch bug and discussion context
 #   review-run.sh fetch-diff     check-only mode: just fetch the PR diff for the non-ASCII gate
-#   review-run.sh skip-notice    post the one-time "review is off by default for this branch pair" comment
+#   review-run.sh skip-notice    post the one-time "review is off by default for this branch pair / on request here" comment
 #   review-run.sh english-check  the non-ASCII comment gate (its own commit status)
 #   review-run.sh sandbox        run the review in the isolated container
 #   review-run.sh post           render the review, post the comment and set the commit status
@@ -1154,7 +1154,7 @@ fetch_pr_diff_only() {
   fi
 }
 
-# Skipped-review mode: tells the PR once that the review is off by default for this branch pair. The text never
+# Skipped-review mode: tells the PR once that the review is off by default for this branch pair or this repository. The text never
 # changes between pushes, so an existing notice is left alone instead of being edited or re-posted.
 post_skip_notice() {
   local marker="<!-- Claude-Review-Skipped -->" existing
@@ -1167,6 +1167,17 @@ post_skip_notice() {
     return 0
   fi
   local head="${PR_BRANCH//\`/}" base="${BASE_BRANCH//\`/}"
+  # An on-demand repository: the first /review turns the review on for every later push of this PR
+  if [ "${SKIP_REASON:-}" = "on_demand" ]; then
+    cat > /tmp/skip-notice.md <<EOF
+**Claude Code Review** runs in \`${REPO_NAME//\`/}\` only on request.
+
+To review this pull request, the PR author can comment \`/review\`. After that, every new push to this pull request is reviewed automatically. Questions? Contact ${SKIP_REVIEW_CONTACT}.
+EOF
+    upsert_review_comment "$ORG_NAME/$REPO_NAME" "$PR_NUMBER" /tmp/skip-notice.md "" "" "$marker" \
+      || echo "::warning::Could not post the skipped-review notice"
+    return 0
+  fi
   local reason="these changes were already reviewed" how="the PR author can comment \`/review\`"
   # Renovate's bot account opens these PRs, so nobody can send /review as their author
   if [[ "$PR_BRANCH" == renovate/* ]]; then

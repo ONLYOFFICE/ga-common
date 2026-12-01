@@ -55,6 +55,11 @@ on:
         required: false
         type: boolean
         default: false
+      on_demand:
+        description: 'The repository is reviewed on request (set by the Lambda): a push is reviewed only in a PR that already has a review'
+        required: false
+        type: boolean
+        default: false
 
 env:
   GITEA_HOST: ${{ secrets.CI_GITEA_HOST }}
@@ -79,11 +84,14 @@ jobs:
       FORCE_REVIEW: ${{ inputs.force }}
       CHECK_ONLY: ${{ inputs.check_only }}
       MANUAL_ONLY: ${{ inputs.manual_only }}
+      ON_DEMAND: ${{ inputs.on_demand }}
     steps:
       - name: Resolve inputs
         id: resolve
         env:
           GITEA_TOKEN: ${{ secrets.PAT_GITEA_TOKEN }}
+          # The account behind PAT_GITEA_TOKEN that posts the review comments (also used by the review sweep).
+          REVIEW_BOT_LOGIN: ${{ vars.REVIEW_BOT_LOGIN }}
         run: |
           set -euo pipefail
           if [[ "$PR_URL" =~ ^https?://[^/]+/([^/]+)/([^/]+)/pulls/([0-9]+) ]]; then
@@ -110,6 +118,7 @@ jobs:
 
           # A skipped pair runs in check-only mode; a repository that is check-only anyway gets no notice, and an explicit force overrides the skip.
           REVIEW_SKIPPED=false
+          SKIP_REASON=
           if [ "$CHECK_ONLY" != "true" ] && [ "$FORCE_REVIEW" != "true" ]; then
             IFS=',' read -ra SKIP_RULES <<< "${SKIP_REVIEW_MERGES// /}"
             for rule in "${SKIP_RULES[@]}"; do
@@ -117,15 +126,49 @@ jobs:
               # Unquoted on the right-hand side on purpose: the patterns are globs.
               if [[ "$PR_BRANCH" == ${rule%%>*} && "$BASE_BRANCH" == ${rule#*>} ]]; then
                 REVIEW_SKIPPED=true
+                SKIP_REASON=branch_pair
                 break
               fi
             done
           fi
+
+          # An on-demand repository reviews a push only once the PR has a review comment, i.e. after the first /review.
+          # Only the bot's own comment counts, so a planted marker cannot turn paid reviews on.
+          if [ "$REVIEW_SKIPPED" != "true" ] && [ "$ON_DEMAND" = "true" ] && [ "$CHECK_ONLY" != "true" ] && [ "$FORCE_REVIEW" != "true" ]; then
+            HAS_REVIEW=false
+            [ -n "${REVIEW_BOT_LOGIN:-}" ] \
+              || echo "::warning::REVIEW_BOT_LOGIN is unset - a review comment of any author turns the on-demand review on"
+            PAGE=1
+            while :; do
+              COMMENTS=$(curl -sf -H "Authorization: token $GITEA_TOKEN" \
+                "https://$GITEA_HOST/api/v1/repos/$ORG_NAME/$REPO_NAME/issues/$PR_NUMBER/comments?page=$PAGE&limit=50") \
+                || { echo "::warning::Could not list the PR comments - treating the PR as not reviewed yet"; break; }
+              [ "$(jq 'length' <<< "$COMMENTS")" -gt 0 ] || break
+              if jq -e --arg bot "${REVIEW_BOT_LOGIN:-}" 'any(.[];
+                  ($bot == "" or ((.user.login // "") | ascii_downcase) == ($bot | ascii_downcase))
+                  and ((.body // "") | contains("<!-- Claude-Review:")))' <<< "$COMMENTS" > /dev/null; then
+                HAS_REVIEW=true
+                break
+              fi
+              PAGE=$((PAGE + 1))
+            done
+            if [ "$HAS_REVIEW" = "true" ]; then
+              echo "On-demand repository: the PR was already reviewed, reviewing this push"
+            else
+              REVIEW_SKIPPED=true
+              SKIP_REASON=on_demand
+            fi
+          fi
+
           ONLY_CHECK=$CHECK_ONLY
           [ "$REVIEW_SKIPPED" = "true" ] && ONLY_CHECK=true
-          { echo "ONLY_CHECK=$ONLY_CHECK"; echo "REVIEW_SKIPPED=$REVIEW_SKIPPED"; } >> "$GITHUB_ENV"
+          { echo "ONLY_CHECK=$ONLY_CHECK"; echo "REVIEW_SKIPPED=$REVIEW_SKIPPED"; echo "SKIP_REASON=$SKIP_REASON"; } >> "$GITHUB_ENV"
           { echo "only_check=$ONLY_CHECK"; echo "skipped=$REVIEW_SKIPPED"; } >> "$GITHUB_OUTPUT"
-          [ "$REVIEW_SKIPPED" = "true" ] && echo "Review skipped by default for $PR_BRANCH → $BASE_BRANCH (check-only mode)" || true
+          if [ "$SKIP_REASON" = "on_demand" ]; then
+            echo "Review is on request in $ORG_NAME/$REPO_NAME and this PR has none yet (check-only mode)"
+          elif [ "$REVIEW_SKIPPED" = "true" ]; then
+            echo "Review skipped by default for $PR_BRANCH → $BASE_BRANCH (check-only mode)"
+          fi
 
       - name: Select API key
         id: select_key

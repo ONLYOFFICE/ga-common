@@ -42,6 +42,12 @@ CHECK_ONLY_REPOSITORIES = tuple(
     for value in os.getenv("CHECK_ONLY_REPOSITORIES", "").split(",")
     if value.strip()
 )
+# Repositories reviewed on request: a push is reviewed only in a PR where the review command was used once.
+ON_DEMAND_REPOSITORIES = tuple(
+    value.strip()
+    for value in os.getenv("ON_DEMAND_REPOSITORIES", "").split(",")
+    if value.strip()
+)
 # Default WIP title prefixes (comma-separated string). Override with WIP_PREFIXES env var.
 # Matching is case-insensitive with an alphanumeric-continuation guard: a bare prefix like "WIP"
 # matches "WIP", "WIP:", "WIP - x", "WIP foo" but never "WIPe".
@@ -96,6 +102,14 @@ def load_config():
             for value in os.getenv(
                 "CHECK_ONLY_REPOSITORIES",
                 ",".join(CHECK_ONLY_REPOSITORIES),
+            ).split(",")
+            if value.strip()
+        ),
+        "on_demand_repositories": tuple(
+            value.strip()
+            for value in os.getenv(
+                "ON_DEMAND_REPOSITORIES",
+                ",".join(ON_DEMAND_REPOSITORIES),
             ).split(",")
             if value.strip()
         ),
@@ -171,9 +185,10 @@ def is_repository_allowed(full_name, repo_name, allowed_repositories):
     return full_name in allowed_repositories or repo_name in allowed_repositories
 
 
-def is_repository_not_allowed(full_name, repo_name, not_allowed_repositories):
+# Case-insensitive membership in a repository list given as "repo" or "ORG/repo" entries.
+def matches_repository_list(full_name, repo_name, repositories):
     repository_names = {full_name.casefold(), repo_name.casefold()}
-    return any(value.casefold() in repository_names for value in not_allowed_repositories)
+    return any(value.casefold() in repository_names for value in repositories)
 
 
 def is_work_in_progress(title, prefixes):
@@ -389,7 +404,7 @@ def lambda_handler(event, context):
         return response(400, {"ok": False, "error": str(error)})
 
     full_name = f"{inputs['org_name']}/{inputs['repo_name']}"
-    if is_repository_not_allowed(
+    if matches_repository_list(
         full_name,
         inputs["repo_name"],
         config["not_allowed_repositories"],
@@ -400,10 +415,17 @@ def lambda_handler(event, context):
         )
 
     # Review is skipped for these repositories, but the non-ASCII comment check still runs.
-    check_only = is_repository_not_allowed(
+    check_only = matches_repository_list(
         full_name,
         inputs["repo_name"],
         config["check_only_repositories"],
+    )
+
+    # The workflow reviews a push here only in a PR that already has a review; a review command always runs.
+    on_demand = not force and not check_only and matches_repository_list(
+        full_name,
+        inputs["repo_name"],
+        config["on_demand_repositories"],
     )
 
     if not is_repository_allowed(full_name, inputs["repo_name"], config["allowed_repositories"]):
@@ -422,6 +444,8 @@ def lambda_handler(event, context):
         dispatch_inputs["force"] = "true"
     if manual_only:
         dispatch_inputs["manual_only"] = "true"
+    if on_demand:
+        dispatch_inputs["on_demand"] = "true"
     status, body = dispatch_workflow(config, dispatch_inputs)
     if status < 200 or status >= 300:
         return response(
@@ -441,6 +465,7 @@ def lambda_handler(event, context):
         "pr_number": inputs["pr_number"],
         "check_only": check_only,
         "manual_only": manual_only,
+        "on_demand": on_demand,
         "workflow": f"{config['workflow_owner']}/{config['workflow_repo']}/{config['workflow_id']}",
         "ref": config["workflow_ref"],
     }
