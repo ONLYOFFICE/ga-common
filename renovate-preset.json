@@ -1,0 +1,100 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Renovate settings of every repository the ga-common Renovate workflow processes, passed in RENOVATE_FORCE, so they also override a repository's own renovate.json",
+  "enabledManagers": [
+    "github-actions",
+    "custom.regex",
+    "npm"
+  ],
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": [
+      "before 6am on the first day of the month"
+    ]
+  },
+  "pinDigests": true,
+  "semanticCommits": "disabled",
+  "schedule": [
+    "before 6am on monday"
+  ],
+  "minimumReleaseAge": "7 days",
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Images pinned by tag and digest (name:tag@sha256:...) in scripts, workflows, compose/env/HCL files and Dockerfiles",
+      "managerFilePatterns": [
+        "/(^|/)Dockerfile[^/]*$/",
+        "/\\.(sh|ya?ml|hcl|env)$/",
+        "/(^|/)apps-ssl-setup$/"
+      ],
+      "matchStrings": [
+        "(?<depName>(?:[a-z0-9][a-z0-9._-]*(?::[0-9]+)?/)*[a-z0-9][a-z0-9._-]*):(?<currentValue>[A-Za-z0-9_][A-Za-z0-9._-]{0,127})@(?<currentDigest>sha256:[a-f0-9]{64})"
+      ],
+      "datasourceTemplate": "docker"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchManagers": [
+        "github-actions"
+      ],
+      "groupName": "workflow actions"
+    },
+    {
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "matchDatasources": [
+        "docker"
+      ],
+      "groupName": "pinned images"
+    },
+    {
+      "description": "npm is off by default, so a package.json appearing in another repository is left alone; the next rule turns it on for document-server-package",
+      "matchManagers": [
+        "npm"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "The npm helpers of document-server-package (json, replace), pinned by its package-lock.json; must stay after the rule above, a later rule wins",
+      "matchManagers": [
+        "npm"
+      ],
+      "matchRepositories": [
+        "ONLYOFFICE/document-server-package"
+      ],
+      "enabled": true,
+      "groupName": "npm helpers"
+    },
+    {
+      "description": "Runner images and Node versions are chosen deliberately, only actions are tracked",
+      "matchDatasources": [
+        "github-runners",
+        "node-version"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Tool versions passed to setup actions (with: version) are chosen deliberately, only actions are tracked",
+      "matchDepTypes": [
+        "uses-with"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Gitea does not support the artifact actions v4 and later",
+      "matchFileNames": [
+        ".gitea/**"
+      ],
+      "matchPackageNames": [
+        "actions/upload-artifact",
+        "actions/download-artifact"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "enabled": false
+    }
+  ]
+}

@@ -2,7 +2,7 @@ name: Renovate
 
 on:
   schedule:
-    # Mondays at 03:00 UTC: inside the "before 6am on monday" window the repositories' renovate.json files allow.
+    # Mondays at 03:00 UTC: inside the "before 6am on monday" window of renovate-preset.json.
     - cron: '0 3 * * 1'
   workflow_dispatch:
     inputs:
@@ -39,7 +39,7 @@ env:
   # Last tested image tag; bump it here after checking a manual dry run.
   DEFAULT_RENOVATE_VERSION: '44.221.4'
   # Repositories processed when neither the input nor the RENOVATE_REPOSITORIES variable names any.
-  DEFAULT_REPOSITORIES: 'ONLYOFFICE/ga-common,ONLYOFFICE/DocSpace-buildtools,ONLYOFFICE/DocSpace,ONLYOFFICE/Docker-DocumentServer,ONLYOFFICE/OneClickInstall-Docs,ONLYOFFICE/OneClickInstall-Workspace'
+  DEFAULT_REPOSITORIES: 'ONLYOFFICE/ga-common,ONLYOFFICE/DocSpace-buildtools,ONLYOFFICE/DocSpace,ONLYOFFICE/Docker-DocumentServer,ONLYOFFICE/OneClickInstall-Docs,ONLYOFFICE/OneClickInstall-Workspace,ONLYOFFICE/document-server-package'
 
 jobs:
   renovate:
@@ -49,6 +49,12 @@ jobs:
       run:
         shell: bash
     steps:
+      # renovate-preset.json of this ref holds the rules of every processed repository, so a dry run of a branch tests that branch's rules
+      - name: Checkout the Renovate rules
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
       - name: Run Renovate
         id: renovate
         env:
@@ -120,13 +126,16 @@ jobs:
             echo "$branch"
           }
 
+          # The rules reach every run through RENOVATE_FORCE below, which overrides a repository's own renovate.json, so none is needed or wins
+          rules=$(jq -c 'del(."$schema")' renovate-preset.json) || { echo "::error::renovate-preset.json is missing or not valid JSON"; exit 1; }
+
           options=(
             -e RENOVATE_PLATFORM=gitea
             -e "RENOVATE_ENDPOINT=https://${GITEA_HOST}/api/v1/"
             -e RENOVATE_TOKEN
             -e GITHUB_COM_TOKEN
-            # Only repositories that carry their own renovate.json take part, and none is onboarded automatically
-            -e RENOVATE_REQUIRE_CONFIG=required
+            # The repository list above is the opt-in: a listed repository is processed with or without its own renovate.json, and none is onboarded
+            -e RENOVATE_REQUIRE_CONFIG=optional
             -e RENOVATE_ONBOARDING=false
             # One pull request per repository: majors go into the same group instead of a second branch that conflicts with it
             -e RENOVATE_SEPARATE_MAJOR_MINOR=false
@@ -134,7 +143,7 @@ jobs:
           )
           [ -z "${GIT_AUTHOR_VARIABLE:-}" ] || options+=(-e "RENOVATE_GIT_AUTHOR=${GIT_AUTHOR_VARIABLE}")
           [ "$dry_run" = "false" ] || options+=(-e RENOVATE_DRY_RUN=full)
-          # A manual run works now, outside the schedule window of the repositories' renovate.json
+          # A manual run works now, outside the schedule window of renovate-preset.json
           manual=false
           [ "$EVENT_NAME" != "workflow_dispatch" ] || manual=true
 
@@ -142,24 +151,24 @@ jobs:
           log=$(mktemp)
           failed=()
           IFS=',' read -ra repository_list <<< "$repositories"
-          # One Renovate run per repository: RENOVATE_FORCE carries that repository's target branch
+          # One Renovate run per repository: RENOVATE_FORCE carries the rules and that repository's target branch
           for repository in "${repository_list[@]}"; do
             # Fail closed: a guess would send the pull requests to the default branch
             if ! target=$(target_branch "$repository"); then
               echo "::error::${repository}: cannot list the branches, skipped"; failed+=("$repository"); continue
             fi
-            force=$(jq -cn --arg branch "$target" --argjson manual "$manual" \
-              '(if $manual then {schedule: ["at any time"]} else {} end) + (if $branch != "" then {baseBranchPatterns: [$branch]} else {} end)')
+            force=$(jq -cn --argjson rules "$rules" --arg branch "$target" --argjson manual "$manual" \
+              '$rules + (if $manual then {schedule: ["at any time"]} else {} end) + (if $branch != "" then {baseBranchPatterns: [$branch]} else {} end)')
             echo "::group::${repository} -> ${target:-default branch}"
             docker run --rm "${options[@]}" -e "RENOVATE_REPOSITORIES=${repository}" -e "RENOVATE_FORCE=${force}" \
               "renovate/renovate:${version}" 2>&1 | tee -a "$log" || failed+=("$repository")
             echo "::endgroup::"
           done
 
-          # A listed repository without renovate.json on its default branch is only an INFO line and exit code 0
+          # A listed repository that Renovate skips (empty or archived) is only an INFO line and exit code 0
           disabled=$(sed -n 's/.*Repository is disabled.*(repository=\([^)]*\)).*/\1/p' "$log" | sort -u | paste -sd ',' -)
           if [ -n "$disabled" ]; then
-            echo "::error::no renovate.json on the default branch, nothing was done for: ${disabled}"
+            echo "::error::Renovate skipped these repositories as disabled, nothing was done for: ${disabled}"
           fi
           if [ "${#failed[@]}" -gt 0 ]; then
             echo "::error::Renovate failed for: $(IFS=','; echo "${failed[*]}")"
