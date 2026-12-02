@@ -61,15 +61,10 @@ working_comment_markers() {
 _run_url() { echo "https://$GITEA_HOST/${WORKFLOW_REPO:-$ORG_NAME/ga-common}/actions/runs/$GITHUB_RUN_ID"; }
 
 fetch_all_comments() {
-  local endpoint="$1" all="[]" page=1
-  while true; do
-    local batch; batch=$(gitea_api "$endpoint?limit=50&page=$page") || { echo "Error fetching page $page of $endpoint" >&2; return 1; }
-    local count; count=$(echo "$batch" | jq 'length') || return 1
-    [ "$count" -eq 0 ] && break
-    all=$(jq -n --argjson a "$all" --argjson b "$batch" '$a + $b') || return 1
-    [ "$count" -lt 50 ] && break
-    (( page++ ))
-  done
+  # One request: the issue comments endpoint has no page/limit and returns every comment, so a page loop never ends.
+  local endpoint="$1" all
+  all=$(gitea_api "$endpoint") || { echo "Error fetching $endpoint" >&2; return 1; }
+  jq -e 'type == "array"' <<< "$all" > /dev/null 2>&1 || { echo "Unexpected answer from $endpoint" >&2; return 1; }
   echo "$all"
 }
 

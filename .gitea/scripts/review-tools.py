@@ -523,14 +523,20 @@ def paginate(path, limit=50, max_items=None):
     return items
 
 
+def get_list(path):
+    """GET a list endpoint that has no page/limit (it returns every item and ignores both); [] on anything else."""
+    items = api_get(path)
+    return items if isinstance(items, list) else []
+
+
 def author(entry):
     return (entry.get("user") or {}).get("login") or "unknown"
 
 
 def render_comments(pr_number):
     try:
-        # Wide enough to reach the recent end of a long thread: the newest explanation is the point.
-        comments = paginate(f"issues/{pr_number}/comments", max_items=MAX_COMMENTS * 20)
+        # The whole thread in one request (the endpoint is not paginated): the newest explanation is the point.
+        comments = get_list(f"issues/{pr_number}/comments")
     except Exception:  # noqa: BLE001 - network/API hiccup, never fatal
         return []
     human = [c for c in comments
@@ -565,10 +571,7 @@ def render_reviews(pr_number):
         lines.append(f"- @{author(r)} [{state}]" + (f": {body}" if body else ""))
         if comments_count and inline_used < MAX_INLINE:
             try:
-                inline = paginate(
-                    f"pulls/{pr_number}/reviews/{r.get('id')}/comments",
-                    max_items=MAX_INLINE - inline_used,
-                )
+                inline = get_list(f"pulls/{pr_number}/reviews/{r.get('id')}/comments")
             except Exception:  # noqa: BLE001
                 inline = []
             for ic in inline:

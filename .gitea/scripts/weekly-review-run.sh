@@ -142,15 +142,11 @@ _latest_weekly_pr() {
 
 # Every comment of a pull request as one JSON array; returns 1 when they cannot be read.
 _pr_comments() {
-  local NUMBER="$1" PAGE=1 ALL="[]" PAGE_JSON
-  while [ "$PAGE" -le 10 ]; do
-    PAGE_JSON=$(_weekly_api GET "/repos/$WEEKLY_ORG/$WEEKLY_REPO/issues/$NUMBER/comments?limit=50&page=$PAGE" || true)
-    jq -e 'type == "array"' <<< "$PAGE_JSON" > /dev/null 2>&1 || return 1
-    ALL=$(jq -c --argjson found "$ALL" '$found + .' <<< "$PAGE_JSON")
-    [ "$(jq 'length' <<< "$PAGE_JSON")" -lt 50 ] && break
-    PAGE=$((PAGE + 1))
-  done
-  printf '%s' "$ALL"
+  # One request: the endpoint has no page/limit and returns every comment, so paging would only repeat them.
+  local NUMBER="$1" ALL
+  ALL=$(_weekly_api GET "/repos/$WEEKLY_ORG/$WEEKLY_REPO/issues/$NUMBER/comments" || true)
+  jq -e 'type == "array"' <<< "$ALL" > /dev/null 2>&1 || return 1
+  jq -c '.' <<< "$ALL"
 }
 
 # The newest window-end timestamp among the markers in the text on stdin.

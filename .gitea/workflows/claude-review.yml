@@ -138,20 +138,17 @@ jobs:
             HAS_REVIEW=false
             [ -n "${REVIEW_BOT_LOGIN:-}" ] \
               || echo "::warning::REVIEW_BOT_LOGIN is unset - a review comment of any author turns the on-demand review on"
-            PAGE=1
-            while :; do
-              COMMENTS=$(curl -sf -H "Authorization: token $GITEA_TOKEN" \
-                "https://$GITEA_HOST/api/v1/repos/$ORG_NAME/$REPO_NAME/issues/$PR_NUMBER/comments?page=$PAGE&limit=50") \
-                || { echo "::warning::Could not list the PR comments - treating the PR as not reviewed yet"; break; }
-              [ "$(jq 'length' <<< "$COMMENTS")" -gt 0 ] || break
+            # One request: this Gitea endpoint ignores page/limit and returns every comment, so a page loop never ends.
+            if COMMENTS=$(curl -sf --max-time 60 --retry 2 -H "Authorization: token $GITEA_TOKEN" \
+                "https://$GITEA_HOST/api/v1/repos/$ORG_NAME/$REPO_NAME/issues/$PR_NUMBER/comments"); then
               if jq -e --arg bot "${REVIEW_BOT_LOGIN:-}" 'any(.[];
                   ($bot == "" or ((.user.login // "") | ascii_downcase) == ($bot | ascii_downcase))
                   and ((.body // "") | contains("<!-- Claude-Review:")))' <<< "$COMMENTS" > /dev/null; then
                 HAS_REVIEW=true
-                break
               fi
-              PAGE=$((PAGE + 1))
-            done
+            else
+              echo "::warning::Could not list the PR comments - treating the PR as not reviewed yet"
+            fi
             if [ "$HAS_REVIEW" = "true" ]; then
               echo "On-demand repository: the PR was already reviewed, reviewing this push"
             else
