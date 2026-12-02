@@ -9,7 +9,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Two distinct CI platforms live side by side and must not be conflated:
 
 - **`.github/`** — GitHub Actions. Reusable workflows (`workflow_call`) plus scheduled org-wide jobs.
-- **`.gitea/`** — Gitea Actions. The Claude Code Review pipeline (`workflow_dispatch` only), Bugzilla triage (`workflow_dispatch` only) and the weekly release review (`schedule` + `workflow_dispatch`), plus Renovate for pinned actions (`schedule` + `workflow_dispatch`). Gitea ≠ GitHub: some action features and contexts differ, and Gitea is self-hosted at `$GITEA_HOST`.
+- **`.gitea/`** — Gitea Actions. The Claude Code Review pipeline (`workflow_dispatch` only), Bugzilla triage (`workflow_dispatch` only) and the weekly release review (`schedule` + `workflow_dispatch`), plus Renovate for pinned actions, images and downloads and the Pin Watchdog for pinned keys (both `schedule` + `workflow_dispatch`). Gitea ≠ GitHub: some action features and contexts differ, and Gitea is self-hosted at `$GITEA_HOST`.
 
 ## Architecture: the Claude Code Review pipeline
 
@@ -112,6 +112,16 @@ Central Renovate run for the Gitea repositories: cron Monday 03:00 UTC (inside t
 - **Claude Code Review** is off by default for `renovate/*` pull requests (`SKIP_REVIEW_MERGES` in `claude-review.yml`): only the non-ASCII check runs, and the one-time notice points to a manual run with `force`, since the bot account is their author and cannot send `/review`.
 - Tested on the production Gitea: ga-common's first real run opened the pin and major pull requests (#51, #52), and act_runner resolves the SHA-pinned actions. A dry run for DocSpace-buildtools picked `release/v4.1.0` as the target branch.
 
+## Pin Watchdog (`.gitea/workflows/pin-watchdog.yml`)
+
+Weekly check (Monday 04:00 UTC, an hour after Renovate, or `workflow_dispatch`) of what Renovate cannot update: the signing keys the repositories pin by fingerprint, and downloads behind a moving link pinned by SHA-256. `pin-watchdog-tools.py check` reads `.gitea/pin-watchdog.json`, and fails the step with a Telegram message listing the problems; a quiet week sends nothing.
+
+- **Expected values come from the repositories**: each check names the pinning file and a regex (`pins`, `sha256Pins`, or `variants` with two groups, release and fingerprint, for a URL template with `{variant}`); the file is read through the Gitea API on the branch Renovate targets (same choice as `target_branch` in `renovate.yml`, keep them in sync). Nothing in the config repeats a pin, and a pin the regex no longer finds is reported as a problem too. Several places pinning the same key must agree.
+- **Per key**: the set of primary fingerprints of the downloaded key file(s) must equal the pinned set (an added or replaced key is reported); a pinned key is reported when revoked, expired, expiring within `expiryWarningDays` (60), or without a valid signing (sub)key. `gpg --show-keys` with a throw-away relative home (also works with the MSYS gpg of Git for Windows).
+- **Per SHA-256 pin**: the live file's checksum must equal the pinned one (the MySQL key file, whose expiry Oracle extends in place; the VC++ 2015-2022 redistributable, a link Microsoft republishes).
+- Covered: yarn and NodeSource (DocSpace-buildtools package build), the Microsoft keys, OpenResty (installer and Dockerfile), EPEL 7-10 (Apps and Docs installers), RPM Fusion (RHEL 8 only), MySQL 2025 (expires 2027-10-23), Mono (Workspace), the VC++ redistributable (document-server-package).
+- Secrets: `CI_GITEA_HOST`, `PAT_GITEA_TOKEN` (read access to the pinning repositories is enough), `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID` (the alert loop is the one of `renovate.yml`, keep them identical). Listed in `workflows-notify.yaml` (`WORKFLOWS_GITEA`).
+
 ## Script layout in `.gitea/scripts/`
 
 Each workflow has one `<workflow>-run.sh` (what its steps execute, one subcommand per step) and one `<workflow>-tools.py` module (helpers those steps call). Python modules are run as `python3 .gitea/scripts/<module>.py <subcommand> [args]`; shell ones as `bash .gitea/scripts/triage-run.sh <step>` (or `source`d for the functions).
@@ -119,6 +129,7 @@ Each workflow has one `<workflow>-run.sh` (what its steps execute, one subcomman
 - Claude Code Review (`claude-review.yml`): `review-run.sh prepare | skip-notice | english-check | sandbox | post` (one subcommand per workflow step), `review-tools.py render | discussion | check-english | phases | skills-missing`; its sweep (`claude-review-sweep.yml`): `review-sweep-run.sh sweep`, which sources `review-run.sh` for the Gitea API helpers and the marker constants.
 - Bugzilla triage and bug-to-PR (`bugzilla-triage.yml`): `triage-run.sh prepare | sandbox | open-pr | report | publish`, one subcommand per workflow step; `triage-tools.py fetch-attachments | expand-attachments | select-repos | expand-repos | render | check-patch | line-origin` (`check-patch` validates the model's patch before anything is pushed, and refuses on any doubt).
 - Weekly release review (`weekly-review.yml`): `weekly-review-run.sh prepare | sandbox | open-pr | notify`, `weekly-review-tools.py select | render`; reuses `triage-tools.py check-patch` and `common.py extract-json`. Prompts and schemas in `weekly/`.
+- Pin Watchdog (`pin-watchdog.yml`): `pin-watchdog-tools.py check`, config in `.gitea/pin-watchdog.json`.
 - Shared: `common.py bugzilla-context | extract-json` (bug data for a prompt; validating the model's JSON answer against a schema).
 
 Each subcommand keeps the exit-code contract its standalone script had: `check-patch` fails closed (exit 0 only for an acceptable patch), `line-origin`, `fetch-attachments`, `expand-attachments` and `review-tools.py discussion` never fail the caller, and `review-tools.py check-english` uses exit 1 only for "violations found" (2 means the check itself could not run).

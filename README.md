@@ -66,6 +66,12 @@ Keeps the GitHub Actions pinned by commit SHA in the workflows of connected Gite
 
 Needs the `CI_GITEA_HOST`, `PAT_GITEA_TOKEN` (write access to the listed repositories), `RENOVATE_GITHUB_COM_TOKEN` (a public read-only GitHub token, Renovate looks the versions up on github.com) and `TELEGRAM_*` secrets.
 
+### Pin Watchdog
+
+Checks every Monday at 04:00 UTC (`.gitea/workflows/pin-watchdog.yml`) the signing keys the connected repositories pin by fingerprint and the downloads behind a moving link pinned by SHA-256, which Renovate cannot update: a changed or added key, a revoked key, one expiring within 60 days, or a changed file is sent to Telegram. The expected values are read from the pinning files themselves (`.gitea/pin-watchdog.json` names the file and a regex for each); a manual run is available.
+
+Needs the `CI_GITEA_HOST`, `PAT_GITEA_TOKEN` (read access to the pinning repositories) and `TELEGRAM_*` secrets.
+
 ### Claude Code Review
 
 Automated AI code review for pull requests across all connected Gitea repositories.

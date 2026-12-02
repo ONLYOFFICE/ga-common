@@ -102,6 +102,7 @@ jobs:
                                       | renovate              | Renovate
                                       | weekly-review         | Weekly Review
                                       | bugzilla-triage       | Bugzilla Triage
+                                      | pin-watchdog          | Pin Watchdog
           # GitHub workflows that run trivy-scan.yml (repo | workflow | label); their nightly scans go out as one message.
           TRIVY_SCANS: |
             DocSpace-buildtools       | main-build            | Apps

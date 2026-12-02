@@ -1,0 +1,87 @@
+name: Pin Watchdog
+
+on:
+  schedule:
+    # Mondays at 04:00 UTC, an hour after the Renovate run
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pin-watchdog
+  cancel-in-progress: false
+
+jobs:
+  watchdog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout the checks
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check the pinned keys and downloads
+        env:
+          GITEA_HOST: ${{ secrets.CI_GITEA_HOST }}
+          # Read access to the pinning repositories is enough; the same bot token as the Renovate run
+          GITEA_TOKEN: ${{ secrets.PAT_GITEA_TOKEN }}
+          WATCHDOG_REPORT: ${{ runner.temp }}/pin-watchdog.txt
+        run: |
+          set -euo pipefail
+          : "${GITEA_HOST:?CI_GITEA_HOST is required}"
+          : "${GITEA_TOKEN:?PAT_GITEA_TOKEN is required}"
+          command -v gpg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -yqq gnupg >/dev/null; }
+          python3 .gitea/scripts/pin-watchdog-tools.py check
+
+      - name: Notify on problems
+        if: failure()
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GITEA_HOST: ${{ secrets.CI_GITEA_HOST }}
+          WATCHDOG_REPORT: ${{ runner.temp }}/pin-watchdog.txt
+        run: |
+          set -uo pipefail
+          if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
+            echo "::warning::TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is unset - alert not sent"; exit 0
+          fi
+          # The problems found, else (the check itself broke) a plain failure alert
+          if [ -s "$WATCHDOG_REPORT" ]; then
+            TEXT=$(printf "%s\n%s" "🔑 Pinned keys and downloads need attention" "$(sed 's/^/• /' "$WATCHDOG_REPORT")")
+          else
+            TEXT="⚠️ Pin Watchdog run failed"
+          fi
+          TEXT=$(printf "%s\n%s" "$TEXT" "ga-common / Pin Watchdog")
+          # No literal host: it comes from the CI_GITEA_HOST secret, and ga-common is mirrored to public GitHub
+          if [ -n "${GITEA_HOST:-}" ]; then
+            TEXT=$(printf "%s\nhttps://%s/%s/actions/runs/%s" "$TEXT" "$GITEA_HOST" "${GITHUB_REPOSITORY:-ONLYOFFICE/ga-common}" "$GITHUB_RUN_ID")
+          fi
+          # Telegram takes 4096 characters; jq cuts by characters, not bytes, so a Cyrillic or emoji character is never split
+          TEXT=$(jq -rn --arg text "$TEXT" '$text | if length > 3900 then .[0:3900] + "\n…" else . end')
+          # TELEGRAM_CHAT_ID may hold several chat IDs separated by commas; blanks and repeats are skipped
+          SENT_COUNT=0
+          SEEN_IDS=","
+          IFS=',' read -ra CHAT_IDS <<< "$TELEGRAM_CHAT_ID"
+          for CHAT_ID in "${CHAT_IDS[@]}"; do
+            CHAT_ID="${CHAT_ID//[[:space:]]/}"
+            [ -n "$CHAT_ID" ] || continue
+            case "$SEEN_IDS" in *",$CHAT_ID,"*) continue ;; esac
+            SEEN_IDS+="$CHAT_ID,"
+            if curl -sS --fail --max-time 20 --retry 2 -o /dev/null -X POST \
+              "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+              -H "Content-Type: application/json" \
+              -d "$(jq -n --arg id "$CHAT_ID" --arg text "$TEXT" \
+                    '{chat_id:$id,text:$text,disable_web_page_preview:true}')"; then
+              SENT_COUNT=$((SENT_COUNT + 1))
+            else
+              echo "::warning::Telegram alert was not delivered to chat $CHAT_ID"
+            fi
+          done
+          if [ "$SENT_COUNT" -gt 0 ]; then echo "Alert sent"; else echo "::warning::Telegram alert was not delivered to any chat"; fi

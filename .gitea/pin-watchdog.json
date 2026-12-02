@@ -1,0 +1,76 @@
+{
+  "description": "Signing keys and moving downloads the repositories pin; pin-watchdog-tools.py reads each expected value from the pinning file on the branch Renovate targets, so nothing here repeats a pin. A 'variants' entry has a regex with two groups (variant, value) and a URL template with {variant}.",
+  "expiryWarningDays": 60,
+  "checks": [
+    {
+      "name": "Yarn apt key",
+      "kind": "gpg",
+      "urls": ["https://dl.yarnpkg.com/debian/pubkey.gpg"],
+      "pins": [{"repository": "ONLYOFFICE/DocSpace-buildtools", "file": ".github/workflows/build_packages.yml", "regex": "yarnkey\\.gpg\\)\" = \"([0-9A-F ]+)\""}]
+    },
+    {
+      "name": "NodeSource apt key",
+      "kind": "gpg",
+      "urls": ["https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key"],
+      "pins": [{"repository": "ONLYOFFICE/DocSpace-buildtools", "file": ".github/workflows/build_packages.yml", "regex": "nodesource\\.gpg\\)\" = \"([0-9A-F ]+)\""}]
+    },
+    {
+      "name": "Microsoft package keys",
+      "kind": "gpg",
+      "urls": ["https://packages.microsoft.com/keys/microsoft.asc", "https://packages.microsoft.com/keys/microsoft-2025.asc"],
+      "pins": [{"repository": "ONLYOFFICE/DocSpace-buildtools", "file": "install/OneClickInstall/install-Debian/install-preq.sh", "regex": "MICROSOFT_KEY_FINGERPRINTS=\"([0-9A-F ]+)\""}]
+    },
+    {
+      "name": "OpenResty repository key",
+      "kind": "gpg",
+      "urls": ["https://openresty.org/package/pubkey.gpg"],
+      "pins": [
+        {"repository": "ONLYOFFICE/DocSpace-buildtools", "file": "install/OneClickInstall/install-Debian/install-preq.sh", "regex": "openresty\\.gpg[^\\n]*\" = \"([0-9A-F]{40})\""},
+        {"repository": "ONLYOFFICE/DocSpace-buildtools", "file": "install/docker/build/Dockerfile", "regex": "openresty\\.gpg[^\\n]*\" = \"([0-9A-F]{40})\""}
+      ]
+    },
+    {
+      "name": "EPEL key (Apps installer)",
+      "kind": "gpg",
+      "urlTemplate": "https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-{variant}",
+      "variants": {"repository": "ONLYOFFICE/DocSpace-buildtools", "file": "install/OneClickInstall/install-RedHat/install-preq.sh", "regex": "\\[([0-9]+)\\]=\"([0-9A-F]{40})\""}
+    },
+    {
+      "name": "EPEL key (Docs installer, RedHat)",
+      "kind": "gpg",
+      "urlTemplate": "https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-{variant}",
+      "variants": {"repository": "ONLYOFFICE/OneClickInstall-Docs", "file": "install-RedHat/install-preq.sh", "regex": "([0-9]+)\\) EPEL_KEY_FINGERPRINT=\"([0-9A-F]{40})\""}
+    },
+    {
+      "name": "EPEL key (Docs installer, Docker)",
+      "kind": "gpg",
+      "urlTemplate": "https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-{variant}",
+      "variants": {"repository": "ONLYOFFICE/OneClickInstall-Docs", "file": "install.sh", "regex": "([0-9]+)\\) EPEL_KEY_FINGERPRINT=\"([0-9A-F]{40})\""}
+    },
+    {
+      "name": "RPM Fusion free key (RHEL 8, the only release the Apps installer adds it on)",
+      "kind": "gpg",
+      "urls": ["https://download1.rpmfusion.org/free/el/RPM-GPG-KEY-rpmfusion-free-el-8"],
+      "pins": [{"repository": "ONLYOFFICE/DocSpace-buildtools", "file": "install/OneClickInstall/install-RedHat/install-preq.sh", "regex": "rpmfusion-free-el-\\$\\{REV\\}\" \"([0-9A-F]{40})\""}]
+    },
+    {
+      "name": "MySQL RPM key",
+      "kind": "gpg",
+      "urls": ["https://repo.mysql.com/RPM-GPG-KEY-mysql-2025"],
+      "pins": [{"repository": "ONLYOFFICE/DocSpace-buildtools", "file": "install/OneClickInstall/install-RedHat/install-preq.sh", "regex": "RPM-GPG-KEY-mysql-2025 is the 2023 key \\(([0-9A-F]{40})\\)"}],
+      "sha256Pins": [{"repository": "ONLYOFFICE/DocSpace-buildtools", "file": "install/OneClickInstall/install-RedHat/install-preq.sh", "regex": "MYSQL_KEY_SHA256=\"([0-9a-f]{64})\""}]
+    },
+    {
+      "name": "Mono repository key (Workspace)",
+      "kind": "gpg",
+      "urlTemplate": "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x{value}",
+      "pins": [{"repository": "ONLYOFFICE/OneClickInstall-Workspace", "file": "install-RedHat/install-preq.sh", "regex": "search=0x([0-9A-F]{40})"}]
+    },
+    {
+      "name": "VC++ 2015-2022 redistributable (moving link)",
+      "kind": "sha256",
+      "urls": ["https://aka.ms/vs/17/release/vc_redist.x64.exe"],
+      "sha256Pins": [{"repository": "ONLYOFFICE/document-server-package", "file": "Makefile", "regex": "\\$\\(VC2022\\)\\s*: sha256 = ([0-9a-f]{64})"}]
+    }
+  ]
+}
