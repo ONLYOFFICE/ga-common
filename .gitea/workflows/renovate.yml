@@ -139,6 +139,8 @@ jobs:
             -e RENOVATE_ONBOARDING=false
             # One pull request per repository: majors go into the same group instead of a second branch that conflicts with it
             -e RENOVATE_SEPARATE_MAJOR_MINOR=false
+            # The only command a post-upgrade task may run: the checksum script of renovate/ with plain arguments (no shell, see run_renovate)
+            -e 'RENOVATE_ALLOWED_COMMANDS=["^node /opt/ga-common/pin-checksums\\.mjs (url|pypi) [A-Za-z0-9._/+-]+ [A-Za-z0-9._/+-]+ [A-Za-z0-9._/+-]+$"]'
             -e "LOG_LEVEL=${INPUT_LOG_LEVEL:-info}"
           )
           [ -z "${GIT_AUTHOR_VARIABLE:-}" ] || options+=(-e "RENOVATE_GIT_AUTHOR=${GIT_AUTHOR_VARIABLE}")
@@ -146,6 +148,14 @@ jobs:
           # A manual run works now, outside the schedule window of renovate-preset.json
           manual=false
           [ "$EVENT_NAME" != "workflow_dispatch" ] || manual=true
+
+          # renovate/ goes into the container by docker cp: a bind mount would name a path on the runner's host, not in this job container
+          run_renovate() {
+            local container
+            container=$(docker create --rm "${options[@]}" -e "RENOVATE_REPOSITORIES=$1" -e "RENOVATE_FORCE=$2" "renovate/renovate:${version}") || return 1
+            docker cp renovate/. "${container}:/opt/ga-common" || { docker rm -f "${container}" >/dev/null 2>&1; return 1; }
+            docker start -a "${container}"
+          }
 
           echo "Renovate ${version}, repositories: ${repositories}, dry run: ${dry_run}"
           log=$(mktemp)
@@ -160,8 +170,7 @@ jobs:
             force=$(jq -cn --argjson rules "$rules" --arg branch "$target" --argjson manual "$manual" \
               '$rules + (if $manual then {schedule: ["at any time"]} else {} end) + (if $branch != "" then {baseBranchPatterns: [$branch]} else {} end)')
             echo "::group::${repository} -> ${target:-default branch}"
-            docker run --rm "${options[@]}" -e "RENOVATE_REPOSITORIES=${repository}" -e "RENOVATE_FORCE=${force}" \
-              "renovate/renovate:${version}" 2>&1 | tee -a "$log" || failed+=("$repository")
+            run_renovate "$repository" "$force" 2>&1 | tee -a "$log" || failed+=("$repository")
             echo "::endgroup::"
           done
 

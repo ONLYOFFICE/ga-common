@@ -9,10 +9,9 @@
   "lockFileMaintenance": {
     "enabled": true,
     "schedule": [
-      "before 6am on the first day of the month"
+      "before 6am on monday"
     ]
   },
-  "pinDigests": true,
   "semanticCommits": "disabled",
   "schedule": [
     "before 6am on monday"
@@ -31,6 +30,102 @@
         "(?<depName>(?:[a-z0-9][a-z0-9._-]*(?::[0-9]+)?/)*[a-z0-9][a-z0-9._-]*):(?<currentValue>[A-Za-z0-9_][A-Za-z0-9._-]{0,127})@(?<currentDigest>sha256:[a-f0-9]{64})"
       ],
       "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Versions marked by a '# renovate: datasource=<datasource> depName=<name> [registryUrl=<url>] [extractVersion=<regex>]' comment on the line above 'NAME=<version>' (also NAME: / NAME := / ARG NAME=); their files' checksums follow through '# checksum: <name> <url with {{version}}>' annotations",
+      "managerFilePatterns": [
+        "/(^|/)Dockerfile[^/]*$/",
+        "/\\.(sh|ya?ml|mk)$/",
+        "/(^|/)Makefile$/"
+      ],
+      "matchStrings": [
+        "#\\s*renovate:\\s*datasource=(?<datasource>[a-z-]+)\\s+depName=(?<depName>\\S+)(?:\\s+registryUrl=(?<registryUrl>\\S+))?(?:\\s+extractVersion=(?<extractVersion>\\S+))?[ \\t]*\\r?\\n[^\\n]*?\\b[A-Z][A-Z0-9_]*\\s*(?::=|=|:)\\s*[\"']?(?<currentValue>[^\\s\"';]+)"
+      ],
+      "depTypeTemplate": "pinned-download"
+    },
+    {
+      "customType": "regex",
+      "description": "Erlang/OTP of the Docs Windows build: release folder and file name in the Makefile and the Inno Setup scripts (each a separate match, so every place is bumped)",
+      "managerFilePatterns": [
+        "/(^|/)Makefile$/",
+        "/(^|/)exe/[^/]+\\.iss$/"
+      ],
+      "matchStrings": [
+        "/OTP-(?<currentValue>[0-9.]+)/",
+        "otp_win64_(?<currentValue>[0-9.]+)\\.exe"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "erlang/otp",
+      "versioningTemplate": "loose",
+      "depTypeTemplate": "pinned-download",
+      "extractVersionTemplate": "^OTP-(?<version>[0-9.]+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "RabbitMQ of the Docs Windows build: release folder, file name and the 'RabbitMQ x.y.z' captions",
+      "managerFilePatterns": [
+        "/(^|/)Makefile$/",
+        "/(^|/)exe/[^/]+\\.iss$/"
+      ],
+      "matchStrings": [
+        "rabbitmq-server/releases/download/v(?<currentValue>[0-9.]+)/",
+        "rabbitmq-server-(?<currentValue>[0-9.]+)\\.exe",
+        "RabbitMQ (?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "rabbitmq/rabbitmq-server",
+      "versioningTemplate": "loose",
+      "depTypeTemplate": "pinned-download",
+      "extractVersionTemplate": "^v(?<version>[0-9.]+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "win-acme (ONLYOFFICE build) of the Docs Windows build: release folder, file name and the 'WinAcme vx.y.z.n' captions",
+      "managerFilePatterns": [
+        "/(^|/)Makefile$/",
+        "/(^|/)exe/[^/]+\\.iss$/"
+      ],
+      "matchStrings": [
+        "win-acme-installer/releases/download/v(?<currentValue>[0-9.]+)/",
+        "Win-acme-(?<currentValue>[0-9.]+)\\.msi",
+        "WinAcme v(?<currentValue>[0-9.]+)"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "ONLYOFFICE/win-acme-installer",
+      "versioningTemplate": "loose",
+      "depTypeTemplate": "pinned-download",
+      "extractVersionTemplate": "^v(?<version>[0-9.]+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "Redis (ONLYOFFICE build) of the Docs Windows build: release folder, file name, the 'Redis x.y.z' captions and Version := 'x.y.z' (the only three-part Version in exe/products.iss)",
+      "managerFilePatterns": [
+        "/(^|/)Makefile$/",
+        "/(^|/)exe/[^/]+\\.iss$/"
+      ],
+      "matchStrings": [
+        "redis-windows/releases/download/(?<currentValue>[0-9.]+)/",
+        "Redis-(?<currentValue>[0-9.]+)-Windows-x64\\.msi",
+        "Redis (?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)",
+        "Version := '(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)';"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "ONLYOFFICE/redis-windows",
+      "versioningTemplate": "loose",
+      "depTypeTemplate": "pinned-download"
+    },
+    {
+      "customType": "regex",
+      "description": "Python modules of the Docs Windows installer, one '<name>==<version> --hash=sha256:...' line each (the installer reads one line per module, so Renovate's pip manager, which needs the multi-line form, is not used)",
+      "managerFilePatterns": [
+        "/(^|/)python-requirements\\.txt$/"
+      ],
+      "matchStrings": [
+        "(?m)^(?<depName>[A-Za-z0-9][A-Za-z0-9._-]*)==(?<currentValue>[^\\s]+)\\s+--hash=sha256:"
+      ],
+      "datasourceTemplate": "pypi",
+      "depTypeTemplate": "pinned-pip"
     }
   ],
   "packageRules": [
@@ -38,7 +133,9 @@
       "matchManagers": [
         "github-actions"
       ],
-      "groupName": "workflow actions"
+      "groupName": "workflow actions",
+      "description": "Actions are pinned by commit digest; set here and not at the top, because RENOVATE_FORCE re-applies top-level keys over every package rule",
+      "pinDigests": true
     },
     {
       "matchManagers": [
@@ -48,6 +145,66 @@
         "docker"
       ],
       "groupName": "pinned images"
+    },
+    {
+      "description": "Downloads pinned by version and SHA-256: after the version bump, pin-checksums.mjs (copied into the Renovate container by the workflow) puts the new files' checksums in place of the old ones",
+      "matchDepTypes": [
+        "pinned-download"
+      ],
+      "groupName": "pinned downloads",
+      "postUpgradeTasks": {
+        "commands": [
+          "node /opt/ga-common/pin-checksums.mjs url {{{depName}}} {{{currentValue}}} {{{newValue}}}"
+        ],
+        "fileFilters": [
+          "**/*"
+        ],
+        "executionMode": "update"
+      }
+    },
+    {
+      "description": "Python modules pinned with their PyPI hashes: pin-checksums.mjs writes the hashes of the new release",
+      "matchDepTypes": [
+        "pinned-pip"
+      ],
+      "groupName": "pinned downloads",
+      "postUpgradeTasks": {
+        "commands": [
+          "node /opt/ga-common/pin-checksums.mjs pypi {{{depName}}} {{{currentValue}}} {{{newValue}}}"
+        ],
+        "fileFilters": [
+          "**/*"
+        ],
+        "executionMode": "update"
+      }
+    },
+    {
+      "description": "OTP 27 is the line RabbitMQ 4.3 supports; a new Erlang major goes together with RabbitMQ by hand",
+      "matchPackageNames": [
+        "erlang/otp"
+      ],
+      "allowedVersions": "<28"
+    },
+    {
+      "description": "RabbitMQ stays on 4.3.x, a minor update can need a newer Erlang",
+      "matchPackageNames": [
+        "rabbitmq/rabbitmq-server"
+      ],
+      "allowedVersions": "<4.4"
+    },
+    {
+      "description": "Redis stays on 7.4.x of the ONLYOFFICE Windows build",
+      "matchPackageNames": [
+        "ONLYOFFICE/redis-windows"
+      ],
+      "allowedVersions": "<7.5"
+    },
+    {
+      "description": "nginx stable lines only (even minor)",
+      "matchPackageNames": [
+        "nginx/nginx"
+      ],
+      "allowedVersions": "/^1\\.[0-9]*[02468]\\.[0-9]+$/"
     },
     {
       "description": "npm is off by default, so a package.json appearing in another repository is left alone; the next rule turns it on for document-server-package",
