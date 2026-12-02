@@ -1064,7 +1064,21 @@ run_claude_attempt() {
     docker cp "$SANDBOX_NAME":/output/claude-debug.log ./claude-output/claude-debug.log 2>/dev/null || true
   fi
   [ -s claude-output/claude-output.json ] || echo '{}' > claude-output/claude-output.json
+  report_session_phases
   return "$rc"
+}
+
+# Copies the CLI's session transcripts out of the sandbox and logs the session's time, tokens and cost per phase
+# (review-tools.py phases). Kept outside claude-output/, which a retry's sandbox sees as /output, and never uploaded:
+# a transcript holds whatever the session read or ran. Never fails the step.
+report_session_phases() {
+  rm -rf review-transcripts && mkdir -p review-transcripts
+  if ! docker cp "$SANDBOX_NAME":/home/node/.claude/projects/. review-transcripts/ 2>/dev/null; then
+    echo "::warning::No session transcript in the sandbox - phase breakdown skipped"
+    return 0
+  fi
+  python3 .gitea/scripts/review-tools.py phases review-transcripts \
+    --cli-output claude-output/claude-output.json --json claude-output/phases.json || true
 }
 
 # Runs the review session, validates the result; returns non-zero (after an ::error::) on failure and leaves the failure
@@ -1102,6 +1116,7 @@ run_claude_review() {
         # Keep the first session's debug log apart, the retry writes its own.
         docker exec "$SANDBOX_NAME" mv /output/claude-debug.log /output/claude-debug-attempt1.log 2>/dev/null || true
         [ -n "$HOST_OUTPUT_DIR" ] || docker cp "$SANDBOX_NAME":/output/claude-debug-attempt1.log ./claude-output/ 2>/dev/null || true
+        mv claude-output/phases.json claude-output/phases-attempt1.json 2>/dev/null || true
         sleep 30
         attempt=2
         continue

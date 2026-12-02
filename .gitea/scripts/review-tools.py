@@ -44,6 +44,19 @@ USAGE
   python3 review-tools.py check-english <pr.diff>
 
 Exits with 1 if non-ASCII characters are found in comments of included files.
+
+
+=== phases ===
+Breaks one review session down by phase from the CLI's own session transcript
+(a copy of the sandbox's ~/.claude/projects). A phase starts at each Skill call
+(setup, code-review, security-review, ...), so the last one also holds the work
+after that skill; a subagent counts toward the phase that launched it. Cost is
+priced from the token counts at list price (DEFAULT_PRICES, overridable as JSON
+in REVIEW_PRICES_JSON) and printed next to the CLI's own total for comparison.
+Prints only numbers and skill/agent names, never transcript text.
+
+USAGE
+  python3 review-tools.py phases <transcripts_dir> [--cli-output claude-output.json] [--json phases.json]
 """
 import argparse
 import base64
@@ -913,6 +926,241 @@ def main_check_english() -> None:
 
 
 # ----------------------------------------------------------------------------
+# phases
+# ----------------------------------------------------------------------------
+
+# USD per million tokens: input, output, 5-minute cache write, 1-hour cache write, cache read.
+DEFAULT_PRICES = {
+    "claude-sonnet-5": [2.0, 10.0, 2.5, 4.0, 0.2],
+    "claude-sonnet-5-5": [2.0, 10.0, 2.5, 4.0, 0.1],
+    "claude-opus-5-5": [4.0, 20.0, 5.0, 8.0, 0.4],
+    "claude-haiku-5-5": [0.1, 0.5, 0.125, 0.2, 0.01],
+}
+PHASE_NAME_RE = re.compile(r"[^\w:.-]")
+
+
+def phase_label(value, fallback):
+    """A skill or agent name from the transcript, reduced to a safe short label (the model wrote it)."""
+    label = PHASE_NAME_RE.sub("", str(value or ""))[:40]
+    return label or fallback
+
+
+def parse_timestamp(value):
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def read_transcript(path):
+    """Yields the JSON entries of a transcript file, skipping lines that are not JSON objects."""
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(entry, dict):
+                yield entry
+
+
+def usage_tokens(usage):
+    """Splits a message usage block into input, output, 5-minute write, 1-hour write and cache read tokens."""
+    written = usage.get("cache_creation_input_tokens") or 0
+    split = usage.get("cache_creation") or {}
+    write_1h = split.get("ephemeral_1h_input_tokens") or 0
+    write_5m = split.get("ephemeral_5m_input_tokens")
+    if write_5m is None:
+        write_5m = max(written - write_1h, 0)
+    return [usage.get("input_tokens") or 0, usage.get("output_tokens") or 0, write_5m, write_1h,
+            usage.get("cache_read_input_tokens") or 0]
+
+
+def collect_requests(entries, requests):
+    """Adds every API request found in the entries to `requests` (keyed by request id, since one
+    response is written as several entries) and returns the ones not seen before, in order."""
+    order = []
+    for entry in entries:
+        if entry.get("type") != "assistant":
+            continue
+        message = entry.get("message") or {}
+        usage = message.get("usage")
+        if not isinstance(usage, dict):
+            continue
+        key = entry.get("requestId") or message.get("id") or entry.get("uuid")
+        tokens = usage_tokens(usage)
+        if key in requests:
+            # Split entries repeat the usage; the largest output count is the final one.
+            requests[key]["tokens"][1] = max(requests[key]["tokens"][1], tokens[1])
+            continue
+        requests[key] = {"model": message.get("model") or "", "tokens": tokens,
+                         "time": parse_timestamp(entry.get("timestamp"))}
+        order.append(key)
+    return order
+
+
+def find_main_transcript(transcripts_dir, session_id):
+    import glob
+    if session_id:
+        matches = glob.glob(os.path.join(transcripts_dir, "*", f"{session_id}.jsonl"))
+        if matches:
+            return matches[0]
+    candidates = glob.glob(os.path.join(transcripts_dir, "*", "*.jsonl"))
+    return max(candidates, key=os.path.getmtime) if candidates else None
+
+
+def build_phases(main_path):
+    """Splits one session into phases that start at each Skill call; subagents join the phase that launched them."""
+    import glob
+    requests, phases, tool_phase, owners = {}, [], {}, {}
+    last_time = None
+
+    def start_phase(name, at):
+        phases.append({"name": name, "start": at, "requests": [], "subagents": []})
+
+    def on_main_entry(entry):
+        nonlocal last_time
+        at = parse_timestamp(entry.get("timestamp"))
+        if at is not None:
+            # A sidechain entry can be written after newer ones, so the session ends at the latest time seen.
+            last_time = at if last_time is None else max(last_time, at)
+        if not phases:
+            start_phase("setup", at)
+        if entry.get("type") != "assistant":
+            return
+        message = entry.get("message") or {}
+        # A request belongs to the phase current at its first entry, so the call to a skill stays in the phase before it.
+        owners.setdefault(entry.get("requestId") or message.get("id") or entry.get("uuid"), len(phases) - 1)
+        if entry.get("isSidechain"):
+            return
+        for block in message.get("content") or []:
+            if not isinstance(block, dict) or block.get("type") != "tool_use":
+                continue
+            if block.get("name") == "Skill":
+                tool_input = block.get("input") or {}
+                start_phase(phase_label(tool_input.get("skill") or tool_input.get("command"), "skill"), at)
+            tool_phase[block.get("id")] = len(phases) - 1
+
+    main_entries = list(read_transcript(main_path))
+    for entry in main_entries:
+        on_main_entry(entry)
+    if not phases:
+        start_phase("setup", None)
+
+    # Subagent files go first: a request the main transcript repeats as a sidechain entry then stays with its subagent.
+    session_dir = os.path.splitext(main_path)[0]
+    for path in sorted(glob.glob(os.path.join(session_dir, "subagents", "*.jsonl"))):
+        meta = {}
+        try:
+            with open(os.path.splitext(path)[0] + ".meta.json", encoding="utf-8") as handle:
+                meta = json.load(handle)
+        except (OSError, ValueError):
+            pass
+        order = collect_requests(read_transcript(path), requests)
+        if not order:
+            continue
+        times = [requests[key]["time"] for key in order if requests[key]["time"] is not None]
+        index = tool_phase.get(meta.get("toolUseId"))
+        if index is None:
+            # No known parent call: file it under the phase that was running when it started.
+            index = 0
+            for position, phase in enumerate(phases):
+                if times and phase["start"] is not None and phase["start"] <= min(times):
+                    index = position
+        phases[index]["subagents"].append({"name": phase_label(meta.get("agentType"), "subagent"), "requests": order,
+                                           "seconds": (max(times) - min(times)) if times else 0})
+    for key in collect_requests(main_entries, requests):
+        phases[owners.get(key, 0)]["requests"].append(key)
+    for position, phase in enumerate(phases):
+        end = phases[position + 1]["start"] if position + 1 < len(phases) else last_time
+        phase["seconds"] = (end - phase["start"]) if end is not None and phase["start"] is not None else 0
+    return phases, requests
+
+
+def price_requests(keys, requests, prices):
+    """Sums tokens and list-price cost of the given requests; cost is None when a model has no price."""
+    tokens, cost = [0, 0, 0, 0, 0], 0.0
+    for key in keys:
+        request = requests[key]
+        tokens = [total + part for total, part in zip(tokens, request["tokens"])]
+        rates = prices.get(request["model"])
+        if rates is None or cost is None:
+            cost = None
+            continue
+        cost += sum(part * rate for part, rate in zip(request["tokens"], rates)) / 1e6
+    return tokens, cost
+
+
+def short_count(value):
+    return f"{value / 1e6:.1f}M" if value >= 1e6 else f"{value / 1e3:.0f}k" if value >= 1e3 else str(value)
+
+
+def short_duration(seconds):
+    seconds = int(round(seconds or 0))
+    return f"{seconds // 60}m{seconds % 60:02d}s" if seconds >= 60 else f"{seconds}s"
+
+
+def main_phases():
+    parser = argparse.ArgumentParser(description="Break one review session down by phase from its transcript")
+    parser.add_argument("transcripts_dir", help="copy of the sandbox's ~/.claude/projects")
+    parser.add_argument("--cli-output", help="the CLI's --output-format json result, for the session id and total cost")
+    parser.add_argument("--json", dest="json_out", help="also write the breakdown here as JSON")
+    args = parser.parse_args()
+    prices = dict(DEFAULT_PRICES)
+    if os.environ.get("REVIEW_PRICES_JSON"):
+        prices.update(json.loads(os.environ["REVIEW_PRICES_JSON"]))
+    cli = {}
+    if args.cli_output:
+        try:
+            with open(args.cli_output, encoding="utf-8") as handle:
+                cli = json.load(handle) or {}
+        except (OSError, ValueError):
+            cli = {}
+    main_path = find_main_transcript(args.transcripts_dir, cli.get("session_id"))
+    if not main_path:
+        print("Phases: no session transcript found")
+        return 1
+    phases, requests = build_phases(main_path)
+    rows, priced_total, all_priced = [], 0.0, True
+    for phase in phases:
+        sub_keys = [key for agent in phase["subagents"] for key in agent["requests"]]
+        tokens, cost = price_requests(phase["requests"] + sub_keys, requests, prices)
+        _, sub_cost = price_requests(sub_keys, requests, prices)
+        if cost is None:
+            all_priced = False
+        else:
+            priced_total += cost
+        rows.append({"phase": phase["name"], "seconds": round(phase["seconds"]), "requests": len(phase["requests"]) + len(sub_keys),
+                     "cost_usd": None if cost is None else round(cost, 4),
+                     "tokens": dict(zip(["input", "output", "cache_write_5m", "cache_write_1h", "cache_read"], tokens)),
+                     "subagents": [{"type": agent["name"], "requests": len(agent["requests"]), "seconds": round(agent["seconds"]),
+                                    "cost_usd": price_requests(agent["requests"], requests, prices)[1]} for agent in phase["subagents"]],
+                     "subagent_cost_usd": sub_cost})
+    cli_cost = cli.get("total_cost_usd")
+    head = f"Phases ({len(requests)} requests"
+    head += f", ${priced_total:.3f} at list price" if all_priced else ", some models unpriced"
+    head += f", CLI total ${cli_cost:.3f})" if isinstance(cli_cost, (int, float)) else ")"
+    print(head + ":")
+    for row in rows:
+        tokens = row["tokens"]
+        cost = "$?" if row["cost_usd"] is None else f"${row['cost_usd']:.3f}"
+        line = (f"  {row['phase']:<18} {short_duration(row['seconds']):>7} {row['requests']:>4} req {cost:>8}"
+                f"  read {short_count(tokens['cache_read'])}, write {short_count(tokens['cache_write_5m'] + tokens['cache_write_1h'])},"
+                f" in {short_count(tokens['input'])}, out {short_count(tokens['output'])}")
+        if row["subagents"]:
+            sub_cost = "$?" if row["subagent_cost_usd"] is None else f"${row['subagent_cost_usd']:.3f}"
+            names = ", ".join(sorted({agent["type"] for agent in row["subagents"]}))
+            line += f"  (incl. {len(row['subagents'])} subagent(s) {names}: {sub_cost})"
+        print(line)
+    if args.json_out:
+        with open(args.json_out, "w", encoding="utf-8") as handle:
+            json.dump({"session_id": cli.get("session_id"), "cli_total_cost_usd": cli_cost,
+                       "priced_total_usd": round(priced_total, 4) if all_priced else None, "phases": rows}, handle, indent=2)
+    return 0
+
+
+# ----------------------------------------------------------------------------
 # Subcommands
 # ----------------------------------------------------------------------------
 
@@ -940,12 +1188,24 @@ def run_check_english():
         sys.exit(2)
 
 
-RUNNERS = {"render": run_render, "discussion": run_discussion, "check-english": run_check_english}
+def run_phases():
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:  # noqa: BLE001 - older/odd stdout, fall back to default
+        pass
+    try:
+        sys.exit(main_phases())
+    except Exception as error:  # noqa: BLE001 - a statistics line must never fail the review
+        print(f"Phases: could not read the transcript ({type(error).__name__}: {error})")
+        sys.exit(1)
+
+
+RUNNERS = {"render": run_render, "discussion": run_discussion, "check-english": run_check_english, "phases": run_phases}
 
 
 def main():
     if len(sys.argv) < 2 or sys.argv[1] not in RUNNERS:
-        print("usage: review-tools.py {render|discussion|check-english} [args...]", file=sys.stderr)
+        print("usage: review-tools.py {render|discussion|check-english|phases} [args...]", file=sys.stderr)
         return 2
     command = sys.argv[1]
     # Each subcommand parses its own arguments exactly as the standalone script used to.

@@ -293,6 +293,8 @@ jobs:
             claude-output/claude-debug.log
             claude-output/claude-debug-attempt1.log
             claude-output/claude-output.json
+            claude-output/phases.json
+            claude-output/phases-attempt1.json
           retention-days: 1
           if-no-files-found: ignore
 
