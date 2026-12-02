@@ -57,6 +57,15 @@ Prints only numbers and skill/agent names, never transcript text.
 
 USAGE
   python3 review-tools.py phases <transcripts_dir> [--cli-output claude-output.json] [--json phases.json]
+
+
+=== skills-missing ===
+Prints, comma-separated, which of the required skills (default code-review,security-review)
+the session's main transcript never called through the Skill tool; prints nothing when all
+were called or there is no transcript. review-run.sh resumes the session once when it is not empty.
+
+USAGE
+  python3 review-tools.py skills-missing <transcripts_dir> [--cli-output claude-output.json] [--required a,b]
 """
 import argparse
 import base64
@@ -986,7 +995,8 @@ def collect_requests(entries, requests):
             continue
         message = entry.get("message") or {}
         usage = message.get("usage")
-        if not isinstance(usage, dict):
+        # A resumed session starts with a "<synthetic>" entry the CLI writes itself, not an API request.
+        if not isinstance(usage, dict) or message.get("model") == "<synthetic>":
             continue
         key = entry.get("requestId") or message.get("id") or entry.get("uuid")
         tokens = usage_tokens(usage)
@@ -1160,6 +1170,31 @@ def main_phases():
     return 0
 
 
+def main_skills_missing():
+    parser = argparse.ArgumentParser(description="Name the required skills a review session never called")
+    parser.add_argument("transcripts_dir", help="copy of the sandbox's ~/.claude/projects")
+    parser.add_argument("--cli-output", help="the CLI's --output-format json result, for the session id")
+    parser.add_argument("--required", default="code-review,security-review", help="comma-separated skill names")
+    args = parser.parse_args()
+    cli = {}
+    if args.cli_output:
+        try:
+            with open(args.cli_output, encoding="utf-8") as handle:
+                cli = json.load(handle) or {}
+        except (OSError, ValueError):
+            cli = {}
+    main_path = find_main_transcript(args.transcripts_dir, cli.get("session_id"))
+    if not main_path:
+        # Nothing to judge by: say nothing, so a missing transcript never triggers a paid follow-up.
+        return 0
+    phases, _ = build_phases(main_path)
+    # A plugin skill can be namespaced ("plugin:code-review"); the built-in ones are bare names.
+    called = {phase["name"].rsplit(":", 1)[-1] for phase in phases[1:]}
+    missing = [name for name in args.required.split(",") if name and name not in called]
+    print(",".join(missing))
+    return 0
+
+
 # ----------------------------------------------------------------------------
 # Subcommands
 # ----------------------------------------------------------------------------
@@ -1200,12 +1235,21 @@ def run_phases():
         sys.exit(1)
 
 
-RUNNERS = {"render": run_render, "discussion": run_discussion, "check-english": run_check_english, "phases": run_phases}
+def run_skills_missing():
+    try:
+        sys.exit(main_skills_missing())
+    except Exception as error:  # noqa: BLE001 - an unreadable transcript must not start a follow-up session
+        print(f"could not read the transcript ({type(error).__name__}: {error})", file=sys.stderr)
+        sys.exit(1)
+
+
+RUNNERS = {"render": run_render, "discussion": run_discussion, "check-english": run_check_english, "phases": run_phases,
+           "skills-missing": run_skills_missing}
 
 
 def main():
     if len(sys.argv) < 2 or sys.argv[1] not in RUNNERS:
-        print("usage: review-tools.py {render|discussion|check-english|phases} [args...]", file=sys.stderr)
+        print("usage: review-tools.py {render|discussion|check-english|phases|skills-missing} [args...]", file=sys.stderr)
         return 2
     command = sys.argv[1]
     # Each subcommand parses its own arguments exactly as the standalone script used to.

@@ -1022,15 +1022,19 @@ classify_review_failure() {
   fi
 }
 
-# One claude -p session in the sandbox. Arguments: CLI timeout in seconds, budget in USD. Returns the session's exit code.
+# One claude -p session in the sandbox. Arguments: CLI timeout in seconds, budget in USD, and optionally a session id to
+# resume with /workspace/claude-reminder.txt as the prompt (ensure_review_skills). Returns the session's exit code.
 run_claude_attempt() {
-  local time_limit="$1" budget="$2" rc=0
+  local time_limit="$1" budget="$2" resume_session="${3:-}" rc=0
   # --max-budget-usd bounds cost, the timeout bounds wall-clock, and --debug-file is uploaded by the next step for post-mortem.
   # --disallowedTools Task: full access is a sandbox-safety call, not a cost one - a spawned subagent
   # starts with a fresh context instead of reusing the cheap cached one, and this trades money for wall-clock
   # (confirmed live: a 2-level-deep subagent fork drove one review's cost to $4.70 vs. the usual $0.15-0.30).
-  docker exec --user node -w /workspace -e "REVIEW_CLI_TIMEOUT=$time_limit" -e "CLAUDE_MAX_BUDGET_USD=$budget" "$SANDBOX_NAME" bash -c '
+  docker exec --user node -w /workspace -e "REVIEW_CLI_TIMEOUT=$time_limit" -e "CLAUDE_MAX_BUDGET_USD=$budget" \
+    -e "RESUME_SESSION=$resume_session" "$SANDBOX_NAME" bash -c '
     set -euo pipefail
+    resume_args=() prompt_file=claude-prompt.txt
+    if [ -n "${RESUME_SESSION:-}" ]; then resume_args=(--resume "$RESUME_SESSION"); prompt_file=claude-reminder.txt; fi
     # timeout inside the container, mirroring triage-run.sh: without it a hung session sits
     # there until the job timeout kills the whole runner, and that kill takes the step log and
     # every later step with it - including the notify step, so the failure is never reported.
@@ -1040,11 +1044,11 @@ run_claude_attempt() {
     # session that ended right after a Skill call left .result holding that skills raw output, no
     # JSON at all - common.py extract-json caught it, but only after the fact, with no chance to self-correct).
     timeout "${REVIEW_CLI_TIMEOUT:-900}" \
-    claude -p --model "$CLAUDE_MODEL" --effort "$CLAUDE_EFFORT" --max-budget-usd "$CLAUDE_MAX_BUDGET_USD" \
+    claude -p "${resume_args[@]}" --model "$CLAUDE_MODEL" --effort "$CLAUDE_EFFORT" --max-budget-usd "$CLAUDE_MAX_BUDGET_USD" \
       --debug-file /output/claude-debug.log --output-format json --dangerously-skip-permissions --permission-prompts none \
       --disallowedTools "Task" \
       --json-schema "$(cat /review/review-schema.json)" \
-      < claude-prompt.txt > /output/claude-output.json
+      < "$prompt_file" > /output/claude-output.json
   ' &
   local REVIEW_PID=$!
   # Backgrounded + waited-on, not a blocking foreground call: POSIX defers a shell's own trap
@@ -1087,13 +1091,15 @@ report_session_phases() {
 # so the step's wall-clock and cost bounds stay the same as for a single attempt.
 run_claude_review() {
   local time_left="${REVIEW_CLI_TIMEOUT:-900}" budget_left="$CLAUDE_MAX_BUDGET_USD"
-  local attempt=1 rc started subtype oom result cost kind
+  local attempt=1 rc started subtype oom result cost kind review_started
+  review_started=$(date +%s)
   while true; do
     started=$(date +%s)
     rc=0
     run_claude_attempt "$time_left" "$budget_left" || rc=$?
     if [ "$rc" -eq 0 ] && jq -e '.is_error == false and ((.result // "") | length > 0)' claude-output/claude-output.json > /dev/null 2>&1; then
       rm -f review-failure-kind.txt
+      ensure_review_skills "$(( ${REVIEW_CLI_TIMEOUT:-900} - ($(date +%s) - review_started) ))" "$budget_left"
       return 0
     fi
     subtype=$(jq -r '.subtype // "unknown"' claude-output/claude-output.json 2>/dev/null || echo "unparsable")
@@ -1128,6 +1134,50 @@ run_claude_review() {
   done
 }
 
+# A session that answers without running /code-review or /security-review (claude-sonnet-5-5 did so on small diffs, though
+# REVIEW.md requires both every time) is resumed once with a reminder, within what is left of the time and the budget.
+# The CLI counts --max-budget-usd only for the resumed part, while total_cost_usd stays the whole session's, so the
+# resumed part gets the budget left after the session so far. Arguments: seconds left, budget left before this session (USD).
+# Never fails the step: if the resumed part fails, the first answer is posted.
+ensure_review_skills() {
+  local time_left="$1" budget_left="$2" missing session_id spent skills rc=0
+  local first=claude-output/claude-output-before-reminder.json
+  missing=$(python3 .gitea/scripts/review-tools.py skills-missing review-transcripts --cli-output claude-output/claude-output.json 2>/dev/null) || return 0
+  [ -n "$missing" ] || return 0
+  skills="/${missing//,/ and /}"
+  echo "::warning::The review session answered without running $skills"
+  session_id=$(jq -r '.session_id // empty' claude-output/claude-output.json)
+  spent=$(jq -r '.total_cost_usd // 0' claude-output/claude-output.json)
+  budget_left=$(awk -v total="$budget_left" -v spent="$spent" 'BEGIN { printf "%.2f", total - spent }')
+  if [ -z "$session_id" ] || [ "$time_left" -lt 300 ] || ! awk -v left="$budget_left" 'BEGIN { exit !(left >= 1) }'; then
+    echo "Not resuming the session: ${time_left}s and \$$budget_left left"
+    return 0
+  fi
+  cat > /tmp/claude-reminder.txt << EOF
+You gave your final answer without running $skills. The review instructions require both /code-review and /security-review in every session, whatever the size of the diff. Run $skills now exactly as the instructions say (/code-review with the range given there, /security-review with no argument), merge what they find into your review, and end with the complete final JSON object again, in the same format as before.
+EOF
+  docker cp /tmp/claude-reminder.txt "$SANDBOX_NAME":/workspace/claude-reminder.txt
+  docker exec "$SANDBOX_NAME" chown node:node /workspace/claude-reminder.txt
+  cp claude-output/claude-output.json "$first"
+  # The resumed part writes its own debug log; keep the first one apart, as a retry does.
+  docker exec "$SANDBOX_NAME" mv /output/claude-debug.log /output/claude-debug-before-reminder.log 2>/dev/null || true
+  [ -n "$HOST_OUTPUT_DIR" ] || docker cp "$SANDBOX_NAME":/output/claude-debug-before-reminder.log ./claude-output/ 2>/dev/null || true
+  echo "Resuming the session once to run them, with ${time_left}s and \$$budget_left left"
+  run_claude_attempt "$time_left" "$budget_left" "$session_id" || rc=$?
+  if [ "$rc" -eq 0 ] && jq -e '.is_error == false and ((.result // "") | length > 0)' claude-output/claude-output.json > /dev/null 2>&1; then
+    missing=$(python3 .gitea/scripts/review-tools.py skills-missing review-transcripts --cli-output claude-output/claude-output.json 2>/dev/null) || missing="unknown"
+    echo "Resumed session finished${missing:+ - still not run: $missing}"
+    return 0
+  fi
+  echo "::warning::The resumed session failed (exit $rc) - posting the first answer"
+  # The first answer, with the cost the whole session reached: total_cost_usd is cumulative across a resume.
+  local total
+  total=$(jq -r '.total_cost_usd // 0' claude-output/claude-output.json 2>/dev/null) || total=0
+  jq --argjson total "${total:-0}" '.total_cost_usd = ([.total_cost_usd // 0, $total] | max)' "$first" > claude-output/claude-output.json.tmp \
+    && mv claude-output/claude-output.json.tmp claude-output/claude-output.json
+  rm -f "$first"
+}
+
 # Extracts+validates the model's fenced JSON into claude-structured.json (best-effort - post_review_and_set_status has its own fallback) and echoes a one-line summary.
 summarize_claude_review() {
   jq -r '.result' claude-output/claude-output.json | python3 .gitea/scripts/common.py extract-json > claude-structured.json || {
@@ -1135,8 +1185,10 @@ summarize_claude_review() {
     echo "Result tail: $(jq -r '.result // empty' claude-output/claude-output.json 2>/dev/null | tail -c 500 || true)"
     echo schema > review-failure-kind.txt
   }
-  local STATS FINDINGS COST USAGE
-  STATS=$(jq -r '"\(.num_turns // "?") turns / \((.duration_ms // 0) / 1000 | round)s"' claude-output/claude-output.json)
+  local STATS FINDINGS COST USAGE OUTPUTS=(claude-output/claude-output.json)
+  # After a resume (ensure_review_skills) turns and time are per part, so both parts are added up; the cost is cumulative already.
+  [ -s claude-output/claude-output-before-reminder.json ] && OUTPUTS+=(claude-output/claude-output-before-reminder.json)
+  STATS=$(jq -rs '"\(map(.num_turns // 0) | add) turns / \((map(.duration_ms // 0) | add) / 1000 | round)s"' "${OUTPUTS[@]}")
   FINDINGS=$([ -s claude-structured.json ] && jq '.findings | length' claude-structured.json 2>/dev/null || echo '?')
   COST=$(jq -r '.total_cost_usd // 0 | (. * 1000 | round) / 1000' claude-output/claude-output.json)
   USAGE=$(jq -r '.modelUsage // {} | to_entries | map("\(.key): \(.value.inputTokens // 0)in/\(.value.outputTokens // 0)out") | join(", ")' claude-output/claude-output.json 2>/dev/null || echo "n/a")
