@@ -246,6 +246,8 @@ jobs:
           GITEA_TOKEN: ${{ secrets.PAT_GITEA_TOKEN }}
           BUGZILLA_API_KEY: ${{ secrets.BUGZILLA_API_KEY }}
           BUGZILLA_HOST: ${{ secrets.BUGZILLA_HOST }}
+          # The stale Review error rewrite on an empty PR touches only the bot's own comment.
+          REVIEW_BOT_LOGIN: ${{ vars.REVIEW_BOT_LOGIN }}
         run: |
           set -euo pipefail
           bash .gitea/scripts/review-run.sh prepare

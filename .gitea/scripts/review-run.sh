@@ -68,6 +68,15 @@ fetch_all_comments() {
   echo "$all"
 }
 
+# The collapsed "Previous review" block, with its verdict in the summary, quoting a genuine review (stdin).
+_previous_review_block() {
+  local previous verdict=""
+  previous=$(cat)
+  grep -q "✅ APPROVE" <<< "$previous" && verdict=" - ✅ APPROVE"
+  grep -q "❌ BLOCKED" <<< "$previous" && verdict=" - ❌ BLOCKED"
+  printf -- '---\n\n<details><summary>💬 Previous review%s</summary>\n\n%s\n\n</details>' "$verdict" "$previous"
+}
+
 # Arguments: repo, PR number, tracked comment id, quoted previous review file, marker lines to keep (see working_comment_markers).
 post_working_comment() {
   local repo="$1" pr="$2" comment_id="${3:-}" previous_review_file="${4:-}" keep_markers="${5:-}"
@@ -80,18 +89,7 @@ post_working_comment() {
   # another "Previous review" wrapper inside the last one, forever.
   if [ -n "$previous_review_file" ] && [ -f "$previous_review_file" ] \
      && ! grep -qF "$WORKING_PLACEHOLDER_TEXT" "$previous_review_file"; then
-    local prev_verdict=""
-    grep -q "✅ APPROVE" "$previous_review_file" && prev_verdict=" - ✅ APPROVE"
-    grep -q "❌ BLOCKED" "$previous_review_file" && prev_verdict=" - ❌ BLOCKED"
-    body="$body
-
----
-
-<details><summary>💬 Previous review$prev_verdict</summary>
-
-$(cat "$previous_review_file")
-
-</details>"
+    body=$(printf '%s\n\n%s' "$body" "$(_previous_review_block < "$previous_review_file")")
   fi
   local payload; payload=$(printf '%s\n\n%s' "$body" "${keep_markers:-<!-- Claude-Review: -->}" | jq -Rs .)
   # id + updated_at (tab-separated) - the caller persists updated_at so post_review_and_set_status
@@ -174,6 +172,49 @@ for _ in range(10):
     if not text:
         break
 sys.stdout.buffer.write(text.encode("utf-8"))'
+}
+
+# The last genuine review quoted in a tracked comment body (stdin), minus marker lines (the sweep's retried marker after it hid the quote).
+_previous_review_of() {
+  sed -e '/^<!-- Claude-Review:/d' -e '/^<!-- claude-review-state:/d' -e "/^${RETRIED_MARKER_PREFIX}/d" \
+      -e "/^ℹ️ .*$MANUAL_ONLY_MARKER[[:space:]]*\$/d" | _unwrap_previous_review
+}
+
+# Empty PR (never reviewed): turns the bot's stale Review error into a "nothing to review" note, keeping quote and markers; always returns 0.
+replace_stale_error_comment() {
+  local repo="$1" comments tracked comment_id updated_at body previous new_body live
+  [ -n "${REVIEW_BOT_LOGIN:-}" ] || echo "::warning::REVIEW_BOT_LOGIN is unset - a Review error comment of any author may be rewritten"
+  comments=$(fetch_all_comments "$repo/issues/$PR_NUMBER/comments") || return 0
+  tracked=$(jq -c --arg bot "${REVIEW_BOT_LOGIN:-}" '[.[] | select((.body // "") | contains("<!-- Claude-Review:"))
+      | select($bot == "" or ((.user.login // "") | ascii_downcase) == ($bot | ascii_downcase))] | last // empty' <<< "$comments") || return 0
+  [ -n "$tracked" ] || return 0
+  comment_id=$(jq -r '.id // empty' <<< "$tracked") || return 0
+  updated_at=$(jq -r '.updated_at // empty' <<< "$tracked") || return 0
+  body=$(jq -r '.body' <<< "$tracked") || return 0
+  # First line only: both writers start the body with it, a match further down could be quoted text.
+  [ -n "$comment_id" ] && head -1 <<< "$body" | grep -q '^\*\*Review error\*\*' || return 0
+  new_body="**Claude Code Review** — nothing to review: the PR has no changes (\`${PR_BRANCH//\`/}\` is identical to \`${BASE_BRANCH//\`/}\`). See the [workflow run]($(_run_url))."
+  previous=$(_previous_review_of <<< "$body") || previous=""
+  if [ -n "$previous" ]; then
+    new_body=$(printf '%s\n\n%s' "$new_body" "$(_previous_review_block <<< "$previous")")
+  fi
+  new_body=$(printf '%s\n\n%s' "$new_body" "$(working_comment_markers "$body" "$body")")
+  # A newer push or another writer since the read owns the comment.
+  if is_pr_stale; then
+    echo "A newer push landed on this PR — leaving comment #$comment_id to the superseding run"
+    return 0
+  fi
+  live=$(gitea_api "$repo/issues/comments/$comment_id" 2>/dev/null | jq -r '.updated_at // empty' 2>/dev/null) || live=""
+  if [ -z "$live" ] || [ "$live" != "$updated_at" ]; then
+    echo "::warning::Comment #$comment_id changed or could not be re-read — stale Review error not replaced"
+    return 0
+  fi
+  if gitea_api_json "$repo/issues/comments/$comment_id" -X PATCH -d "$(jq -n --arg body "$new_body" '{body:$body}')" > /dev/null; then
+    echo "Replaced the stale Review error in comment #$comment_id"
+  else
+    echo "::warning::Could not replace the stale Review error in comment #$comment_id"
+  fi
+  return 0
 }
 
 # Per-line variant, for a list where each entry gets its own cap (commit subjects).
@@ -278,6 +319,7 @@ prepare_review_context() {
     set_commit_status "$REPO_PATH" "$PR_SHA" "success" "No changes — nothing to review" "Claude Code Review"
     set_commit_status "$REPO_PATH" "$PR_SHA" "success" "No changes" "Non-ASCII Check"
     echo "skip=true" >> "${GITHUB_OUTPUT:-/dev/null}"
+    replace_stale_error_comment "$REPO_PATH" || echo "::warning::Could not check the tracked comment for a stale Review error"
     return 0
   fi
 
@@ -346,8 +388,7 @@ prepare_review_context() {
   # the skip/state logic. _unwrap_previous_review peels any error/spinner layers first, so
   # what gets re-wrapped is always a real review and never a wrapper around one.
   if [ -n "$PREVIOUS_REVIEW_ANY" ]; then
-    sed -e '/^<!-- Claude-Review:/d' -e '/^<!-- claude-review-state:/d' -e "/^ℹ️ .*$MANUAL_ONLY_MARKER[[:space:]]*\$/d" <<< "$PREVIOUS_REVIEW_ANY" \
-      | _unwrap_previous_review > repo/previous-claude-output.md
+    _previous_review_of <<< "$PREVIOUS_REVIEW_ANY" > repo/previous-claude-output.md
     # No genuine review in there (first round, or nothing but error/spinner layers) - drop the
     # file so neither re-wrap point has anything to quote.
     [ -s repo/previous-claude-output.md ] || rm -f repo/previous-claude-output.md
