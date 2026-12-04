@@ -119,6 +119,12 @@ def load_config():
             if value.strip()
         ),
         "review_command": os.getenv("REVIEW_COMMAND", DEFAULT_REVIEW_COMMAND).strip() or DEFAULT_REVIEW_COMMAND,
+        # Logins allowed to run the review command on any pull request, not only their own.
+        "review_command_users": frozenset(
+            value.strip().casefold()
+            for value in os.getenv("REVIEW_COMMAND_USERS", "").split(",")
+            if value.strip()
+        ),
     }
 
 
@@ -376,11 +382,12 @@ def lambda_handler(event, context):
             return response(502, {"ok": False, "error": "could not fetch the pull request"})
         if pull_request.get("state") == "closed" or pull_request.get("merged"):
             return response(200, {"ok": True, "ignored": True, "reason": "pull request is closed"})
-        # Only the PR author may re-run the review: every run costs money and a comment is open to anyone.
+        # Only the PR author or a listed user may re-run the review: every run costs money and a comment is open to anyone.
         commenter = ((payload.get("comment") or {}).get("user") or payload.get("sender") or {}).get("login") or ""
         author = (pull_request.get("user") or {}).get("login") or ""
-        if not commenter or commenter.casefold() != author.casefold():
-            return response(200, {"ok": True, "ignored": True, "reason": "commenter is not the pull request author"})
+        allowed = commenter.casefold() == author.casefold() or commenter.casefold() in config["review_command_users"]
+        if not commenter or not allowed:
+            return response(200, {"ok": True, "ignored": True, "reason": "commenter is neither the pull request author nor a listed user"})
         payload ={"repository": payload.get("repository"), "number": number, "pull_request": pull_request}
     else:
         action = payload.get("action") or ""
