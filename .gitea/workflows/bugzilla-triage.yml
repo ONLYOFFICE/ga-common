@@ -173,6 +173,8 @@ jobs:
         env:
           GITEA_TOKEN: ${{ secrets.PAT_GITEA_TOKEN }}
           TRIAGE_FIX_PR: ${{ inputs.fix_pr }}
+          # Gitea logins asked to review every opened pull request; the TRIAGE_PR_REVIEWERS variable replaces the default, "none" turns it off.
+          TRIAGE_PR_REVIEWERS: ${{ vars.TRIAGE_PR_REVIEWERS || 'evgeniy-antonyuk' }}
         run: |
           set -euo pipefail
           bash .gitea/scripts/triage-run.sh open-pr

@@ -1275,7 +1275,8 @@ run_claude_fix() {
 # patch is judged by triage-tools.py check-patch before anything is pushed. Nothing here trusts the sandbox.
 #
 # Expects from the job env: BUG_ID, GITEA_HOST. Optional: TRIAGE_ORG (default ONLYOFFICE),
-# TRIAGE_FIX_PR (must be "true" for anything to happen), TRIAGE_FIX_MAX_OPEN (default 5).
+# TRIAGE_FIX_PR (must be "true" for anything to happen), TRIAGE_FIX_MAX_OPEN (default 5),
+# TRIAGE_PR_REVIEWERS (comma-separated Gitea logins asked to review the opened pull request; empty or "none" asks nobody).
 
 FIX_BRANCH_PREFIX="bugfix/claude-bug-"
 
@@ -1606,6 +1607,45 @@ open_fix_pr() {
   fi
   echo "$PR_URL" > fix-pr-url.txt
   echo "Opened pull request: $PR_URL"
+  request_fix_pr_review "$REPO" "$(jq -r '.number // empty' <<< "$RESPONSE" 2>/dev/null | tr -d '\r' || true)"
+  return 0
+}
+
+# Asks the people in TRIAGE_PR_REVIEWERS (comma-separated Gitea logins, "none" to turn off) to review the opened pull request; never fatal.
+request_fix_pr_review() {
+  local REPO="$1" PR_NUMBER="$2" ENTRY LOGIN HTTP_CODE
+  local -a ENTRIES=() LOGINS=()
+  [[ "${TRIAGE_PR_REVIEWERS:-}" =~ ^[[:space:]]*([Nn][Oo][Nn][Ee])?[[:space:]]*$ ]] && return 0
+  IFS=',' read -ra ENTRIES <<< "$TRIAGE_PR_REVIEWERS"
+  for ENTRY in "${ENTRIES[@]}"; do
+    LOGIN="${ENTRY//[[:space:]]/}"
+    LOGIN="${LOGIN#@}"
+    [ -n "$LOGIN" ] || continue
+    if [[ ! "$LOGIN" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+      echo "::warning::Not a Gitea login in TRIAGE_PR_REVIEWERS, skipped: $LOGIN"
+      continue
+    fi
+    # Gitea logins are case-insensitive, so a repeat in another case is still a repeat.
+    case " ${LOGINS[*],,} " in *" ${LOGIN,,} "*) continue ;; esac
+    LOGINS+=("$LOGIN")
+  done
+  [ "${#LOGINS[@]}" -gt 0 ] || return 0
+  if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+    echo "::warning::No pull request number in the API answer - review not requested"
+    _fix_notice "review not requested on the fix pull request for $REPO: no pull request number"
+    return 0
+  fi
+  # One request per login: Gitea refuses the whole list when a single login is unknown or cannot read the repository.
+  for LOGIN in "${LOGINS[@]}"; do
+    HTTP_CODE=$(_fix_api POST "/repos/$TRIAGE_ORG/$REPO/pulls/$PR_NUMBER/requested_reviewers" \
+      -d "{\"reviewers\":[\"$LOGIN\"]}" -o /dev/null -w '%{http_code}' || true)
+    if [ "$HTTP_CODE" = "201" ]; then
+      echo "Review requested from $LOGIN"
+    else
+      echo "::warning::Could not request a review from $LOGIN (HTTP ${HTTP_CODE:-none})"
+      _fix_notice "review not requested from $LOGIN on $REPO#$PR_NUMBER (HTTP ${HTTP_CODE:-none})"
+    fi
+  done
   return 0
 }
 
