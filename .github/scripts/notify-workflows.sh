@@ -387,7 +387,7 @@ build_workflows_report() {
 # Only counts are public there, so only counts are sent, summed per branch. Prints one HTML message, or nothing when no scan ran.
 render_trivy_scans() {
   local AUTH="Authorization: Bearer $GITHUB_TOKEN" REPO WF LABEL LAST_REPO="" BODY="" RUNS RUN_ID JOBS JOB
-  local LINES ICON NAME URL DETAILS HEADER CLEAN
+  local LINES ICON NAME URL QUERY DETAILS HEADER CLEAN SCAN_URL SINGLE_ROW
   while IFS='|' read -r REPO WF LABEL; do
     REPO="$(trim "$REPO")"; WF="$(trim "$WF")"; LABEL="$(trim "$LABEL")"
     [[ -z "$WF" ]] && continue
@@ -407,9 +407,11 @@ render_trivy_scans() {
               '.[]? | select(.title // "" | startswith("Trivy ")) | {title, message, url: $url, done: $done}' >> "$SCAN_FILE" || true
       done
     done
-    # One row per branch, newest scan wins, worst first: icon, branch, job URL, counts summed over the images plus failed images.
+    # One row per branch, newest scan wins, worst first: icon, branch, job URL, code scanning query, counts summed over the images plus failed images.
+    # The SARIF is filed under the scanned branch, so the query filters by it; a title without a branch keeps the unfiltered query.
     LINES="$(jq -sr '[
       map(. + ((.title | capture("^Trivy (?<tag>\\S+)( \\((?<branch>.+)\\))?$")) // {tag: .title, branch: null}))
+      | map(.query = "is%3Aopen+tool%3ATrivy" + (if .branch then "+branch%3A" + (.branch | @uri) else "" end))
       | map(.branch //= .tag) | group_by(.branch) | map(max_by(.done))[]
       | (.message | split(" | ") | map(capture("^(?<image>[^:]+): (?<value>.+)$"))) as $images
       | [$images[] | select(.value == "err") | "\(.image) err"] as $errors
@@ -420,17 +422,28 @@ render_trivy_scans() {
       | ([if $critical > 0 then "\($critical)C" else empty end, if $high > 0 then "\($high)H" else empty end,
           if $secrets > 0 then "\($secrets)S" else empty end] | join("/")) as $sum
       | (if ($errors | length) > 0 then [1, "⚠️"] elif $critical > 0 then [0, "🔴"] elif $high + $secrets > 0 then [2, "🟠"] else [3, "🟢"] end) as $state
-      | {rank: $state[0], row: [$state[1], .branch, .url, ([$sum | select(. != "")] + $errors | join(", "))]}
+      | {rank: $state[0], row: [$state[1], .branch, .url, .query, ([$sum | select(. != "")] + $errors | join(", "))]}
       ] | sort_by(.rank, .row[1])[] | .row | @tsv' "$SCAN_FILE" 2>/dev/null || true)"
     rm -f "$SCAN_FILE"
     [[ -z "$LINES" ]] && continue
-    BODY+="${HEADER} · <a href=\"https://github.com/${GITHUB_ORG}/${REPO}/security/code-scanning?query=is%3Aopen+tool%3ATrivy\">code scanning</a>\n"
+    # One branch: the header links to its alerts; several: each branch links to its own and the header to none.
+    # Only a branch with counts gets a link: a clean one has no alerts, one whose images all failed uploaded no SARIF.
+    SCAN_URL="https://github.com/${GITHUB_ORG}/${REPO}/security/code-scanning?query="
+    SINGLE_ROW=""; [[ "$LINES" != *$'\n'* ]] && SINGLE_ROW=1
+    [[ -n "$SINGLE_ROW" ]] && IFS=$'\t' read -r ICON NAME URL QUERY DETAILS <<< "$LINES"
+    if [[ -n "$SINGLE_ROW" && "$DETAILS" =~ ^[0-9]+[CHS] ]]; then
+      BODY+="${HEADER} · <a href=\"$(html_escape "${SCAN_URL}${QUERY}")\">code scanning</a>\n"
+    else
+      BODY+="${HEADER}\n"
+    fi
     CLEAN=""
-    while IFS=$'\t' read -r ICON NAME URL DETAILS; do
+    while IFS=$'\t' read -r ICON NAME URL QUERY DETAILS; do
       if [[ "$ICON" == "🟢" ]]; then
         CLEAN+="${CLEAN:+, }<a href=\"$(html_escape "$URL")\">$(html_escape "$NAME")</a>"
       else
-        BODY+="$ICON <a href=\"$(html_escape "$URL")\">$(html_escape "$NAME")</a>: $(html_escape "$DETAILS")\n"
+        BODY+="$ICON <a href=\"$(html_escape "$URL")\">$(html_escape "$NAME")</a>: $(html_escape "$DETAILS")"
+        [[ -z "$SINGLE_ROW" && "$DETAILS" =~ ^[0-9]+[CHS] ]] && BODY+=" · <a href=\"$(html_escape "${SCAN_URL}${QUERY}")\">code scanning</a>"
+        BODY+="\n"
       fi
     done <<< "$LINES"
     [[ -n "$CLEAN" ]] && BODY+="🟢 ${CLEAN}\n"
