@@ -373,7 +373,7 @@ prepare_weekly_context() {
 # Same containment as triage-run.sh's and review-run.sh's sandbox sections - an internal network, a
 # Squid proxy that lets through npm and the Anthropic API only, no token, no docker.sock - and
 # deliberately a copy rather than a shared library: the three differ in what they copy in and how many
-# sessions they run. Fixes to the shared parts (the DooD host-path resolution, the backgrounded exec
+# sessions they run. Fixes to the shared parts (copying /output out, never a bind mount, the backgrounded exec
 # so traps fire, the capability drop) are worth porting by hand in both directions.
 
 name_weekly_resources() {
@@ -392,30 +392,11 @@ cleanup_weekly_sandbox() {
   scrub_claude_output
 }
 
-# /output is a bind mount the model can write to, and the artifact upload and the patch reader both
-# follow symlinks: anything that is not a plain file or a directory is removed on every exit path.
+# A second line behind _fetch_output: the artifact upload and the patch reader both follow
+# symlinks, so anything that is not a plain file or a directory is removed on every exit path.
 scrub_claude_output() {
   [ -d claude-output ] || return 0
   find claude-output \( -type l -o -type p -o -type s -o -type b -o -type c \) -delete 2>/dev/null || true
-}
-
-# Resolves the host path backing $PWD (docker -v resolves on the HOST under DooD); empty HOST_OUTPUT_DIR means callers fall back to docker cp.
-resolve_weekly_output_dir() {
-  HOST_OUTPUT_DIR=""
-  local SELF_ID HOST_PWD
-  # By container ID from cgroup, not hostname: this runner sets a custom --hostname unrelated to the real container ID.
-  SELF_ID=$(grep -oE '[0-9a-f]{64}' /proc/self/cgroup 2>/dev/null | head -1 || true)
-  [ -n "$SELF_ID" ] || SELF_ID="$(hostname)"
-  HOST_PWD=$(docker inspect "$SELF_ID" --format '{{json .Mounts}}' 2>/dev/null | jq -er --arg pwd "$PWD" '
-    [.[]? | select(.Destination? as $d | $pwd == $d or ($pwd | startswith($d + "/")))]
-    | sort_by(-(.Destination | length)) | .[0]
-    | if . then .Source + ($pwd | ltrimstr(.Destination)) else empty end
-  ' 2>/dev/null || true)
-  if [ -n "$HOST_PWD" ]; then
-    HOST_OUTPUT_DIR="$HOST_PWD/claude-output"
-  else
-    echo "::warning::Could not resolve the host path backing $PWD via docker inspect - using docker cp instead of a bind mount for /output"
-  fi
 }
 
 # Builds the isolated network, proxy and sandbox, copies the clone and weekly/ in and installs the CLI.
@@ -449,9 +430,7 @@ EOF
     sleep 2
   fi
 
-  # /output is the ONLY bind mount (when resolved) - a dedicated empty dir, never the job's workspace.
-  local OUTPUT_MOUNT_ARGS=()
-  [ -n "$HOST_OUTPUT_DIR" ] && OUTPUT_MOUNT_ARGS=(-v "$HOST_OUTPUT_DIR:/output")
+  # No bind mount, not even /output: its host dir would be claude-output/ in the job workspace, where the session could plant symlinks later steps write through.
   # Commit text is written by anyone with push access, so drop the default capability set and keep only what chown/npm need.
   local HARDENING_ARGS=(
     --cap-drop=ALL
@@ -462,7 +441,6 @@ EOF
   [ -n "${SANDBOX_MEMORY:-}" ] && HARDENING_ARGS+=(--memory="$SANDBOX_MEMORY")
 
   docker run -d --name "$SANDBOX_NAME" --network "$NET_NAME" \
-    "${OUTPUT_MOUNT_ARGS[@]}" \
     "${HARDENING_ARGS[@]}" \
     -e ANTHROPIC_API_KEY \
     -e CLAUDE_CODE_VERSION \
@@ -501,10 +479,18 @@ _budget_left() {
   awk -v spent="$(_spent_usd)" -v cap="$WEEKLY_TOTAL_BUDGET_USD" 'BEGIN { exit !(spent < cap) }'
 }
 
-# Copies an output file out of the sandbox when /output is not a bind mount.
+# Copies a regular file out of /output (docker cp works on a stopped sandbox too); a symlink the session planted is dropped before anything reads it.
 _fetch_output() {
-  [ -z "$HOST_OUTPUT_DIR" ] || return 0
-  docker cp "$SANDBOX_NAME":"/output/$1" "./claude-output/$1" 2>/dev/null || true
+  local tmp
+  # Same filesystem as claude-output/, so the mv is a rename; the subshell's ulimit (500 MB) stops a huge or sparse file from filling the runner's disk.
+  tmp=$(mktemp -d "$PWD/.fetch.XXXXXX") || return 0
+  if (ulimit -f 512000; docker cp "$SANDBOX_NAME":"/output/$1" "$tmp/$1") 2>/dev/null && [ -f "$tmp/$1" ] && [ ! -L "$tmp/$1" ]; then
+    mv -f "$tmp/$1" "claude-output/$1" || true
+  fi
+  # A planted directory can arrive without read permission, which would make rm fail the step under set -e.
+  chmod -R u+rwx "$tmp" 2>/dev/null || true
+  rm -rf "$tmp" 2>/dev/null || true
+  return 0
 }
 
 # One claude -p session in the sandbox. Returns non-zero (after a warning) when it did not finish cleanly.
@@ -981,7 +967,6 @@ weekly_sandbox_step() {
   trap 'exit 143' TERM; trap 'exit 130' INT
   cleanup_weekly_sandbox
 
-  resolve_weekly_output_dir
   setup_weekly_sandbox
 
   local INDEX

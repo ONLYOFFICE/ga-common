@@ -951,7 +951,7 @@ write_result_summary() {
 # Deliberately a sibling of review-run.sh rather than a shared refactor of it: that file is the
 # battle-tested path for every repo's PR review, and the differences here are structural (several
 # repositories side by side under /workspace instead of one, its own prompt/schema paths), not
-# parameters. Fixes that apply to both - the DooD host-path resolution, the backgrounded exec so
+# parameters. Fixes that apply to both - copying /output out (never a bind mount), the backgrounded exec so
 # traps fire, the capability drop - are worth porting by hand in both directions.
 
 # Names this run's resources (per-run, never fixed: a fixed name lets one run's cleanup kill another's live sandbox) and pre-creates claude-output/.
@@ -973,36 +973,30 @@ cleanup_triage_sandbox() {
   scrub_claude_output
 }
 
-# /output is a bind mount the model can write to, and the artifact upload and the patch reader both
-# follow symlinks: a link to /proc/self/environ or a runner file would leave in a downloadable
+# A second line behind fetch_triage_output: the artifact upload and the patch reader both follow
+# symlinks, and a link to /proc/self/environ or a runner file would leave in a downloadable
 # artifact. Anything that is not a plain file or a directory is removed on every exit path.
 scrub_claude_output() {
   [ -d claude-output ] || return 0
   find claude-output \( -type l -o -type p -o -type s -o -type b -o -type c \) -delete 2>/dev/null || true
 }
 
-# Resolves the host path backing $PWD (docker -v resolves on the HOST under DooD); empty HOST_OUTPUT_DIR means callers fall back to docker cp.
-resolve_triage_output_dir() {
-  HOST_OUTPUT_DIR=""
-  # By container ID from cgroup, not hostname: this runner sets a custom --hostname unrelated to the real container ID.
-  local SELF_ID
-  SELF_ID=$(grep -oE '[0-9a-f]{64}' /proc/self/cgroup 2>/dev/null | head -1 || true)
-  [ -n "$SELF_ID" ] || SELF_ID="$(hostname)"
-  local HOST_PWD
-  HOST_PWD=$(docker inspect "$SELF_ID" --format '{{json .Mounts}}' 2>/dev/null | jq -er --arg pwd "$PWD" '
-    [.[]? | select(.Destination? as $d | $pwd == $d or ($pwd | startswith($d + "/")))]
-    | sort_by(-(.Destination | length)) | .[0]
-    | if . then .Source + ($pwd | ltrimstr(.Destination)) else empty end
-  ' 2>/dev/null || true)
-  if [ -n "$HOST_PWD" ]; then
-    HOST_OUTPUT_DIR="$HOST_PWD/claude-output"
-  else
-    echo "::warning::Could not resolve the host path backing $PWD via docker inspect - using docker cp instead of a bind mount for /output"
+# Copies a regular file out of /output (docker cp works on a stopped sandbox too); a symlink the session planted is dropped before anything reads it.
+fetch_triage_output() {
+  local tmp
+  # Same filesystem as claude-output/, so the mv is a rename; the subshell's ulimit (500 MB) stops a huge or sparse file from filling the runner's disk.
+  tmp=$(mktemp -d "$PWD/.fetch.XXXXXX") || return 0
+  if (ulimit -f 512000; docker cp "$SANDBOX_NAME":"/output/$1" "$tmp/$1") 2>/dev/null && [ -f "$tmp/$1" ] && [ ! -L "$tmp/$1" ]; then
+    mv -f "$tmp/$1" "claude-output/$1" || true
   fi
+  # A planted directory can arrive without read permission, which would make rm fail the step under set -e.
+  chmod -R u+rwx "$tmp" 2>/dev/null || true
+  rm -rf "$tmp" 2>/dev/null || true
+  return 0
 }
 
 # Builds the isolated network + egress-restricted proxy + sandbox, copies the cloned repos and triage/ in, installs the CLI.
-# Expects NET_NAME/PROXY_NAME/SANDBOX_NAME/HOST_OUTPUT_DIR set, repos under ./repos/<name>, and claude-prompt.txt in $PWD.
+# Expects NET_NAME/PROXY_NAME/SANDBOX_NAME set, repos under ./repos/<name>, and claude-prompt.txt in $PWD.
 setup_triage_sandbox() {
   docker network create --internal "$NET_NAME" > /dev/null
   mkdir -p /tmp/squid-triage
@@ -1035,9 +1029,7 @@ EOF
     sleep 2
   fi
 
-  # /output is the ONLY bind mount (when resolved) - a dedicated empty dir, never the job's workspace.
-  local OUTPUT_MOUNT_ARGS=()
-  [ -n "$HOST_OUTPUT_DIR" ] && OUTPUT_MOUNT_ARGS=(-v "$HOST_OUTPUT_DIR:/output")
+  # No bind mount, not even /output: its host dir would be claude-output/ in the job workspace, where the session could plant symlinks later steps write through.
   # Triage is untrusted-input processing by definition (the bug report is written by anyone who can
   # file a bug), so drop the default capability set and keep only what the chown/npm work needs.
   local HARDENING_ARGS=(
@@ -1049,7 +1041,6 @@ EOF
   [ -n "${SANDBOX_MEMORY:-}" ] && HARDENING_ARGS+=(--memory="$SANDBOX_MEMORY")
 
   docker run -d --name "$SANDBOX_NAME" --network "$NET_NAME" \
-    "${OUTPUT_MOUNT_ARGS[@]}" \
     "${HARDENING_ARGS[@]}" \
     -e ANTHROPIC_API_KEY \
     -e CLAUDE_CODE_VERSION \
@@ -1146,15 +1137,12 @@ run_claude_triage() {
   wait "$HEARTBEAT_PID" 2>/dev/null || true
   echo "  [triage] finished after $((SECONDS - STARTED))s (exit $rc)"
   # Pull the debug log out before anything else can fail: on a bad run it is the only evidence.
-  docker cp "$SANDBOX_NAME":/output/claude-debug.log ./claude-output/claude-debug.log 2>/dev/null || true
+  fetch_triage_output claude-debug.log
   if [ "$rc" -eq 124 ]; then
     echo "::error::Triage hit the ${TRIAGE_CLI_TIMEOUT:-900}s CLI timeout - raise TRIAGE_CLI_TIMEOUT or lower the effort"
     echo "Debug tail: $(tail -c 400 claude-output/claude-debug.log 2>/dev/null | tr '\n' ' ' || true)"
   fi
-  if [ -z "$HOST_OUTPUT_DIR" ]; then
-    docker cp "$SANDBOX_NAME":/output/claude-output.json ./claude-output/claude-output.json 2>/dev/null || true
-    docker cp "$SANDBOX_NAME":/output/claude-debug.log ./claude-output/claude-debug.log 2>/dev/null || true
-  fi
+  fetch_triage_output claude-output.json
   [ -s claude-output/claude-output.json ] || echo '{}' > claude-output/claude-output.json
 
   if [ "$rc" -ne 0 ] || ! jq -e '.is_error == false and ((.result // "") | length > 0)' claude-output/claude-output.json > /dev/null 2>&1; then
@@ -1192,7 +1180,7 @@ summarize_claude_triage() {
 # change nothing and its context is full of searching, while this one is asked to change exactly the
 # thing the analysis found, starting from a clean checkout.
 #
-# Expects FIX_REPO, fix-prompt.txt and the sandbox variables (SANDBOX_NAME, HOST_OUTPUT_DIR) set.
+# Expects FIX_REPO, fix-prompt.txt and the sandbox variables (SANDBOX_NAME) set.
 # Optional: FIX_MAX_BUDGET_USD (default 3), FIX_CLI_TIMEOUT (default 1200).
 run_claude_fix() {
   local rc=0 CONTAINER_REPO="/workspace/$FIX_REPO"
@@ -1230,8 +1218,8 @@ run_claude_fix() {
   wait "$FIX_PID" || rc=$?
   trap 'exit 143' TERM; trap 'exit 130' INT
 
-  docker cp "$SANDBOX_NAME":/output/fix-debug.log ./claude-output/fix-debug.log 2>/dev/null || true
-  docker cp "$SANDBOX_NAME":/output/fix-output.json ./claude-output/fix-output.json 2>/dev/null || true
+  fetch_triage_output fix-debug.log
+  fetch_triage_output fix-output.json
   # A session that timed out or errored leaves a half-finished edit in the tree. That edit would
   # still be a valid-looking patch, and a plausible broken fix is the one outcome worse than none,
   # so it is discarded unread rather than collected and hoped about.
@@ -1248,7 +1236,7 @@ run_claude_fix() {
 
   docker exec --user node -w "$CONTAINER_REPO" "$SANDBOX_NAME" bash -c \
     'git add -A && git diff --cached --binary --no-color HEAD > /output/fix.patch' || true
-  docker cp "$SANDBOX_NAME":/output/fix.patch ./claude-output/fix.patch 2>/dev/null || true
+  fetch_triage_output fix.patch
 
   jq -r '.result' claude-output/fix-output.json \
     | EXTRACT_JSON_SCHEMA=triage/fix-schema.json python3 .gitea/scripts/common.py extract-json > claude-fix-structured.json || {
@@ -1666,7 +1654,6 @@ triage_sandbox_step() {
   trap 'exit 143' TERM; trap 'exit 130' INT
   cleanup_triage_sandbox
 
-  resolve_triage_output_dir
   setup_triage_sandbox
   run_claude_triage
   summarize_claude_triage
