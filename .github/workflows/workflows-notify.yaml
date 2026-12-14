@@ -108,14 +108,17 @@ jobs:
             DocSpace-buildtools       | main-build            | Apps
             Docker-DocumentServer     | 4testing-build        | Docs
           BUILDSERVER_JOBS: |
-            Docs                      | latest                | TEAMLAB_URL               | /view/OO/job/oo/ | ^(release|hotfix)/v[0-9]+\.[0-9]+\.[0-9]+$
-            Apps                      | appserver rpm         | BUILDSERVER_URL           | /job/appserver.rpm/
-                                      | appserver deb         | BUILDSERVER_URL           | /job/appserver.deb/
-                                      | release deb           | BUILDSERVER_URL           | /job/release.deb/
-                                      | release rpm           | BUILDSERVER_URL           | /job/release.rpm/
-                                      | production deb        | BUILDSERVER_URL           | /job/production.deb.publish/
-                                      | production rpm        | BUILDSERVER_URL           | /job/production.rpm.publish/
-                                      | production exe        | BUILDSERVER_URL           | /job/production.docspace.exe.publish/
+            Docs                      | latest                 | TEAMLAB_URL               | /view/OO/job/oo/ | ^(release|hotfix)/v[0-9]+\.[0-9]+\.[0-9]+$
+            Apps                      | appserver rpm          | BUILDSERVER_URL           | /job/appserver.rpm/
+                                      | appserver deb          | BUILDSERVER_URL           | /job/appserver.deb/
+                                      | appserver exe          | BUILDSERVER_URL           | /job/appserver.exe/
+                                      | release deb            | BUILDSERVER_URL           | /job/release.deb/
+                                      | release rpm            | BUILDSERVER_URL           | /job/release.rpm/
+                                      | release exe            | BUILDSERVER_URL           | /job/release.exe/
+                                      | release enterprise exe | BUILDSERVER_URL           | /job/release.enterprise.exe/
+                                      | production deb         | BUILDSERVER_URL           | /job/production.deb.publish/
+                                      | production rpm         | BUILDSERVER_URL           | /job/production.rpm.publish/
+                                      | production exe         | BUILDSERVER_URL           | /job/production.docspace.exe.publish/
         run: |
           source .github/scripts/notify-workflows.sh
 
