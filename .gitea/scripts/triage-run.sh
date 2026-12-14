@@ -995,6 +995,21 @@ fetch_triage_output() {
   return 0
 }
 
+# Kills every process left running as node; as node, since the sandbox's root has no CAP_KILL, and kill -1 spares only the calling shell.
+stop_triage_leftovers() {
+  docker exec --user node "$SANDBOX_NAME" sh -c 'kill -9 -1 2>/dev/null; exit 0' > /dev/null 2>&1 || true
+}
+
+# Clears the /output paths a writer is about to open: a FIFO left there would block its open() forever, so leftovers are stopped first and the paths removed as root.
+clear_triage_output() {
+  stop_triage_leftovers
+  docker exec -w /output "$SANDBOX_NAME" rm -rf -- "$@" > /dev/null 2>&1 || true
+}
+
+# Job-run git in the sandbox ignores what a session could have written there: global and system config, hooks and fsmonitor (config from the environment outranks the repository's own).
+SANDBOX_GIT_ENV=(-e GIT_CONFIG_GLOBAL=/dev/null -e GIT_CONFIG_NOSYSTEM=1 -e GIT_CONFIG_COUNT=2
+  -e GIT_CONFIG_KEY_0=core.hooksPath -e GIT_CONFIG_VALUE_0=/dev/null -e GIT_CONFIG_KEY_1=core.fsmonitor -e GIT_CONFIG_VALUE_1=false)
+
 # Builds the isolated network + egress-restricted proxy + sandbox, copies the cloned repos and triage/ in, installs the CLI.
 # Expects NET_NAME/PROXY_NAME/SANDBOX_NAME set, repos under ./repos/<name>, and claude-prompt.txt in $PWD.
 setup_triage_sandbox() {
@@ -1104,9 +1119,10 @@ run_claude_triage() {
   # kills the job, and that kill takes the step's whole log with it (seen live - 12 minutes of
   # silence, then every remaining step failed in the same second, including one with if: always()).
   # An exit 124 here is a clean failure the reporting step can still describe.
-  docker exec --user node -w /workspace -e TRIAGE_CLI_TIMEOUT "$SANDBOX_NAME" bash -c '
+  # The timeout wraps bash, not only claude: the redirects are opened before claude starts, and a FIFO there would block with no limit.
+  clear_triage_output claude-debug.log claude-output.json
+  docker exec --user node -w /workspace "$SANDBOX_NAME" timeout "${TRIAGE_CLI_TIMEOUT:-900}" bash -c '
     set -euo pipefail
-    timeout "${TRIAGE_CLI_TIMEOUT:-900}" \
     claude -p --model "$CLAUDE_MODEL" --effort "$CLAUDE_EFFORT" --max-budget-usd "$CLAUDE_MAX_BUDGET_USD" \
       --debug-file /output/claude-debug.log --output-format json --dangerously-skip-permissions --permission-prompts none \
       --disallowedTools "Task" \
@@ -1123,7 +1139,8 @@ run_claude_triage() {
     while kill -0 "$TRIAGE_PID" 2>/dev/null; do
       sleep "${TRIAGE_HEARTBEAT_SECS:-60}"
       kill -0 "$TRIAGE_PID" 2>/dev/null || break
-      local_tail=$(docker exec "$SANDBOX_NAME" sh -c 'tail -c 300 /output/claude-debug.log 2>/dev/null | tr "\n" " "' 2>/dev/null || true)
+      # The session can swap the log for a FIFO, so only a regular file is read, and never for long.
+      local_tail=$(docker exec "$SANDBOX_NAME" sh -c '[ -f /output/claude-debug.log ] && timeout 10 tail -c 300 /output/claude-debug.log 2>/dev/null | tr "\n" " "' 2>/dev/null || true)
       echo "  [triage +$((SECONDS - STARTED))s] still running${local_tail:+ | ...${local_tail: -160}}"
     done
   ) &
@@ -1133,6 +1150,7 @@ run_claude_triage() {
   trap 'docker stop -t 5 "$SANDBOX_NAME" > /dev/null 2>&1 || true' TERM INT
   wait "$TRIAGE_PID" || rc=$?
   trap 'exit 143' TERM; trap 'exit 130' INT
+  stop_triage_leftovers
   kill "$HEARTBEAT_PID" 2>/dev/null || true
   wait "$HEARTBEAT_PID" 2>/dev/null || true
   echo "  [triage] finished after $((SECONDS - STARTED))s (exit $rc)"
@@ -1189,34 +1207,38 @@ run_claude_fix() {
   # scratch files behind, and the patch must contain the fix and nothing else.
   # Every step returns on failure: this function is called as `run_claude_fix || ...`, which turns
   # set -e off inside it, and a paid session must never start on a half-restored checkout.
+  stop_triage_leftovers
   docker exec "$SANDBOX_NAME" rm -rf "$CONTAINER_REPO" || return 1
   docker cp "repos/$FIX_REPO" "$SANDBOX_NAME":/workspace/ || return 1
   docker exec "$SANDBOX_NAME" chown -R node:node "$CONTAINER_REPO" || return 1
   # A throwaway repository with one commit: the diff against it, not a file comparison, is what
   # leaves the sandbox. The clone had its .git removed, so there is no history to collide with.
-  docker exec --user node -w "$CONTAINER_REPO" "$SANDBOX_NAME" bash -c \
+  # A time limit as well: the filters of the repository's own attributes still run.
+  docker exec --user node -w "$CONTAINER_REPO" "${SANDBOX_GIT_ENV[@]}" "$SANDBOX_NAME" timeout "${SANDBOX_GIT_TIMEOUT:-600}" bash -c \
     'git init -q && git add -A && git -c user.name=baseline -c user.email=baseline@localhost commit -q -m baseline' || return 1
-  docker cp fix-prompt.txt "$SANDBOX_NAME":/workspace/fix-prompt.txt || return 1
-  docker exec "$SANDBOX_NAME" chown node:node /workspace/fix-prompt.txt || return 1
+  # Into root-owned /triage, not /workspace: node can neither swap it for a FIFO nor plant a symlink that docker cp would follow.
+  docker cp fix-prompt.txt "$SANDBOX_NAME":/triage/fix-prompt.txt || return 1
+  docker exec "$SANDBOX_NAME" chmod 644 /triage/fix-prompt.txt || return 1
 
   # The edit has its own model, FIX_MODEL; without it the analysis model is used.
   echo "Running the fix with model: ${FIX_MODEL:-$CLAUDE_MODEL}"
   # Same containment as the analysis session, with the timeout inside the container for the same
   # reason: a hung session must end as a clean exit 124 the step can describe, not as a job kill
-  # that takes the step log with it.
-  docker exec --user node -w /workspace -e FIX_MAX_BUDGET_USD -e FIX_CLI_TIMEOUT -e FIX_MODEL "$SANDBOX_NAME" bash -c '
+  # that takes the step log with it. Cleared here, not earlier: the git step above may run code the analysis session left behind.
+  clear_triage_output fix-debug.log fix-output.json
+  docker exec --user node -w /workspace -e FIX_MAX_BUDGET_USD -e FIX_MODEL "$SANDBOX_NAME" timeout "${FIX_CLI_TIMEOUT:-1200}" bash -c '
     set -euo pipefail
-    timeout "${FIX_CLI_TIMEOUT:-1200}" \
     claude -p --model "${FIX_MODEL:-$CLAUDE_MODEL}" --effort "$CLAUDE_EFFORT" --max-budget-usd "${FIX_MAX_BUDGET_USD:-3}" \
       --debug-file /output/fix-debug.log --output-format json --dangerously-skip-permissions --permission-prompts none \
       --disallowedTools "Task" \
       --json-schema "$(cat /triage/fix-schema.json)" \
-      < fix-prompt.txt > /output/fix-output.json
+      < /triage/fix-prompt.txt > /output/fix-output.json
   ' &
   local FIX_PID=$!
   trap 'docker stop -t 5 "$SANDBOX_NAME" > /dev/null 2>&1 || true' TERM INT
   wait "$FIX_PID" || rc=$?
   trap 'exit 143' TERM; trap 'exit 130' INT
+  stop_triage_leftovers
 
   fetch_triage_output fix-debug.log
   fetch_triage_output fix-output.json
@@ -1234,9 +1256,11 @@ run_claude_fix() {
     return 1
   fi
 
-  docker exec --user node -w "$CONTAINER_REPO" "$SANDBOX_NAME" bash -c \
-    'git add -A && git diff --cached --binary --no-color HEAD > /output/fix.patch' || true
-  fetch_triage_output fix.patch
+  # Read from stdout into the job's own file: nothing in /output for a session to plant a FIFO at, and the ulimit (500 MB) caps the size.
+  if ! (ulimit -f 512000; docker exec --user node -w "$CONTAINER_REPO" "${SANDBOX_GIT_ENV[@]}" "$SANDBOX_NAME" timeout "${SANDBOX_GIT_TIMEOUT:-600}" bash -c \
+    'git add -A && git diff --cached --binary --no-color --no-ext-diff --no-textconv HEAD') > claude-output/fix.patch; then
+    rm -f claude-output/fix.patch
+  fi
 
   jq -r '.result' claude-output/fix-output.json \
     | EXTRACT_JSON_SCHEMA=triage/fix-schema.json python3 .gitea/scripts/common.py extract-json > claude-fix-structured.json || {

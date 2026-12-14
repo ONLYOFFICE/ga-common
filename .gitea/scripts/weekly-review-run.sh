@@ -455,10 +455,12 @@ EOF
     -w /workspace \
     node:24 sleep infinity > /dev/null
 
-  docker exec "$SANDBOX_NAME" mkdir -p /workspace/prompts /output
+  docker exec "$SANDBOX_NAME" mkdir -p /workspace /output
   docker cp "$WORK_DIR/src" "$SANDBOX_NAME":/workspace/repo
   # REVIEW.md and FIX.md reference /weekly/*-schema.json, and run_claude_session reads the schemas from there.
   docker cp weekly/. "$SANDBOX_NAME":/weekly/
+  # Prompts live under root-owned /weekly: node can neither swap one for a FIFO nor plant a symlink that docker cp would follow.
+  docker exec "$SANDBOX_NAME" mkdir -p /weekly/prompts
   echo "Files inside container: $(docker exec "$SANDBOX_NAME" sh -c 'find /workspace -type f | wc -l')"
 
   docker exec "$SANDBOX_NAME" npm install -g --no-fund --no-audit --no-update-notifier --loglevel=error "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION:-latest}"
@@ -493,6 +495,21 @@ _fetch_output() {
   return 0
 }
 
+# Kills every process left running as node; as node, since the sandbox's root has no CAP_KILL, and kill -1 spares only the calling shell.
+_stop_leftovers() {
+  docker exec --user node "$SANDBOX_NAME" sh -c 'kill -9 -1 2>/dev/null; exit 0' > /dev/null 2>&1 || true
+}
+
+# Clears the /output paths a writer is about to open: a FIFO left there would block its open() forever, so leftovers are stopped first and the paths removed as root.
+_clear_output() {
+  _stop_leftovers
+  docker exec -w /output "$SANDBOX_NAME" rm -rf -- "$@" > /dev/null 2>&1 || true
+}
+
+# Job-run git in the sandbox ignores what a session could have written there: global and system config, hooks and fsmonitor (config from the environment outranks the repository's own).
+SANDBOX_GIT_ENV=(-e GIT_CONFIG_GLOBAL=/dev/null -e GIT_CONFIG_NOSYSTEM=1 -e GIT_CONFIG_COUNT=2
+  -e GIT_CONFIG_KEY_0=core.hooksPath -e GIT_CONFIG_VALUE_0=/dev/null -e GIT_CONFIG_KEY_1=core.fsmonitor -e GIT_CONFIG_VALUE_1=false)
+
 # One claude -p session in the sandbox. Returns non-zero (after a warning) when it did not finish cleanly.
 #   run_claude_session LABEL WORKDIR PROMPT_PATH SCHEMA_PATH MODEL BUDGET_USD TIMEOUT_SECS
 # The result envelope lands in claude-output/LABEL.json and its debug log in claude-output/LABEL-debug.log.
@@ -503,21 +520,25 @@ run_claude_session() {
   local STARTED=$SECONDS
   # --disallowedTools Task: a spawned subagent starts with a fresh context instead of reusing the
   # cheap cached one, which trades money for wall-clock (see review-run.sh for the measured case).
-  # timeout inside the container, so a hung session ends as a clean exit 124 instead of a job kill.
-  docker exec --user node -w "$WORKDIR" -e CLAUDE_EFFORT "$SANDBOX_NAME" bash -c '
+  # timeout inside the container, so a hung session ends as a clean exit 124 instead of a job kill. It wraps bash, not only
+  # claude: the redirects are opened before claude starts, and a FIFO there would block with no limit.
+  _clear_output "$LABEL.json" "$LABEL-debug.log"
+  docker exec --user node -w "$WORKDIR" -e CLAUDE_EFFORT "$SANDBOX_NAME" timeout "$LIMIT" bash -c '
     set -euo pipefail
-    timeout "$6" claude -p --model "$4" --effort "$CLAUDE_EFFORT" --max-budget-usd "$5" \
+    claude -p --model "$4" --effort "$CLAUDE_EFFORT" --max-budget-usd "$5" \
       --debug-file "/output/$1-debug.log" --output-format json --dangerously-skip-permissions --permission-prompts none \
       --disallowedTools "Task" \
       --json-schema "$(cat "$3")" \
       < "$2" > "/output/$1.json"
-  ' _ "$LABEL" "$PROMPT" "$SCHEMA" "$MODEL" "$BUDGET" "$LIMIT" &
+  ' _ "$LABEL" "$PROMPT" "$SCHEMA" "$MODEL" "$BUDGET" &
   local SESSION_PID=$!
   # Backgrounded and waited on, not foreground: POSIX defers trap delivery until the current
   # foreground command exits, so a cancelled job would otherwise keep the container running.
   trap 'docker stop -t 5 "$SANDBOX_NAME" > /dev/null 2>&1 || true' TERM INT
   wait "$SESSION_PID" || rc=$?
   trap 'exit 143' TERM; trap 'exit 130' INT
+  # Nothing a session started may outlive it: the git steps that follow run in the same container.
+  _stop_leftovers
 
   _fetch_output "$LABEL.json"
   _fetch_output "$LABEL-debug.log"
@@ -550,19 +571,20 @@ _session_text() {
   jq -r 'if .structured_output != null then (.structured_output | tojson) else (.result // "") end' "claude-output/$1.json"
 }
 
-# Renders a prompt template and copies it into the sandbox as /workspace/prompts/NAME.txt.
+# Renders a prompt template and copies it into the sandbox as /weekly/prompts/NAME.txt.
 _install_prompt() {
   local TEMPLATE="$1" NAME="$2" RENDERED="$3"
   envsubst '$ORG_NAME $REPO_NAME $BRANCH $COMMIT_SHA $COMMIT_AUTHOR $COMMIT_SUBJECT $COMMIT_MESSAGE $REVIEW_RANGE $DIFF_SIZE_NOTE $COMMIT_LIST $COMMIT_COUNT $FINDINGS' \
     < "$TEMPLATE" > "$RENDERED"
-  docker cp "$RENDERED" "$SANDBOX_NAME":"/workspace/prompts/$NAME.txt"
-  docker exec "$SANDBOX_NAME" chown node:node "/workspace/prompts/$NAME.txt"
+  docker cp "$RENDERED" "$SANDBOX_NAME":"/weekly/prompts/$NAME.txt"
+  docker exec "$SANDBOX_NAME" chmod 644 "/weekly/prompts/$NAME.txt"
 }
 
 # Puts the fix workspace back on the given commit, discarding whatever a session left behind. Fails
 # when it could not, so a caller about to start a paid session can refuse to.
 _reset_fix_workspace() {
-  docker exec --user node -w /workspace/fix "$SANDBOX_NAME" bash -c \
+  _stop_leftovers
+  docker exec --user node -w /workspace/fix "${SANDBOX_GIT_ENV[@]}" "$SANDBOX_NAME" timeout "${SANDBOX_GIT_TIMEOUT:-600}" bash -c \
     'git reset -q --hard "$1" && git clean -fdxq' _ "$1" > /dev/null 2>&1
 }
 
@@ -594,13 +616,16 @@ _run_limit_reached() {
 # Turns the fix session's working tree into claude-output/LABEL.patch, relative to the head it started on.
 _collect_fix_patch() {
   local LABEL="$1" BASE_HEAD="$2"
-  docker exec --user node -w /workspace/fix "$SANDBOX_NAME" bash -c '
+  # Read from stdout into the job's own file: nothing in /output for a session to plant a FIFO at, and the ulimit (500 MB) caps the size.
+  if ! (ulimit -f 512000; docker exec --user node -w /workspace/fix "${SANDBOX_GIT_ENV[@]}" "$SANDBOX_NAME" timeout "${SANDBOX_GIT_TIMEOUT:-600}" bash -c '
     # A session that committed or moved HEAD is put back first: only the tree is the output.
-    git reset -q --soft "$2" || exit 1
-    git add -A
-    git diff --cached --binary --no-color "$2" > "/output/$1.patch"
-  ' _ "$LABEL" "$BASE_HEAD" || return 1
-  _fetch_output "$LABEL.patch"
+    git reset -q --soft "$1" || exit 1
+    git add -A || exit 1
+    git diff --cached --binary --no-color --no-ext-diff --no-textconv "$1"
+  ' _ "$BASE_HEAD") > "claude-output/$LABEL.patch"; then
+    rm -f "claude-output/$LABEL.patch"
+    return 1
+  fi
   return 0
 }
 
@@ -638,13 +663,13 @@ _review_with_retry() {
     REVIEW_LABEL="$LABEL-review"
     [ "$ATTEMPT" = "1" ] || REVIEW_LABEL="$LABEL-review-retry"
     REVIEW_FAILURE=""
-    if ! run_claude_session "$REVIEW_LABEL" /workspace/repo "/workspace/prompts/$PROMPT_NAME.txt" /weekly/review-schema.json \
+    if ! run_claude_session "$REVIEW_LABEL" /workspace/repo "/weekly/prompts/$PROMPT_NAME.txt" /weekly/review-schema.json \
          "$CLAUDE_MODEL" "$BUDGET" "$LIMIT"; then
       REVIEW_FAILURE="the review session did not finish"
     fi
     _add_commit_cost
     # The review session was asked not to edit anything, but it has unrestricted git: the next one starts from the branch head regardless.
-    docker exec --user node -w /workspace/repo -e BRANCH "$SANDBOX_NAME" bash -c 'git checkout -q --detach "origin/$BRANCH" && git reset -q --hard && git clean -fdxq' > /dev/null 2>&1 || true
+    docker exec --user node -w /workspace/repo -e BRANCH "${SANDBOX_GIT_ENV[@]}" "$SANDBOX_NAME" timeout "${SANDBOX_GIT_TIMEOUT:-600}" bash -c 'git checkout -q --detach "origin/$BRANCH" && git reset -q --hard && git clean -fdxq' > /dev/null 2>&1 || true
     if [ -z "$REVIEW_FAILURE" ]; then
       if _session_text "$REVIEW_LABEL" \
          | EXTRACT_JSON_SCHEMA=weekly/review-schema.json python3 .gitea/scripts/common.py extract-json > "$OUTPUT"; then
@@ -680,7 +705,7 @@ _fix_commit() {
 
   echo "  Writing a fix for $SELECTED_COUNT finding(s)"
   local FIX_OK=true
-  run_claude_session "$LABEL-fix" /workspace/fix "/workspace/prompts/$LABEL-fix.txt" /weekly/fix-schema.json \
+  run_claude_session "$LABEL-fix" /workspace/fix "/weekly/prompts/$LABEL-fix.txt" /weekly/fix-schema.json \
     "${FIX_MODEL:-$CLAUDE_MODEL}" "${FIX_MAX_BUDGET_USD:-2}" "${FIX_CLI_TIMEOUT:-1200}" || FIX_OK=false
   _add_commit_cost
   # A session that timed out or errored leaves a half-finished edit in the tree. It would still be a
@@ -877,14 +902,17 @@ review_branch() {
   export BRANCH
   local BRANCH_DIR="$WORK_DIR/branches/$INDEX"
   echo "=== $BRANCH ==="
-  if ! docker exec --user node -w /workspace/repo -e BRANCH "$SANDBOX_NAME" bash -c \
+  # Earlier sessions ran in this container: stop what they left running, and give every git call a time limit, since the
+  # filters of the repository's own attributes still run.
+  _stop_leftovers
+  if ! docker exec --user node -w /workspace/repo -e BRANCH "${SANDBOX_GIT_ENV[@]}" "$SANDBOX_NAME" timeout "${SANDBOX_GIT_TIMEOUT:-600}" bash -c \
        'git checkout -q --detach "origin/$BRANCH" && git clean -fdxq'; then
     echo "::warning::Could not check out $BRANCH in the sandbox"
     _weekly_notice "weekly review skipped $BRANCH: it could not be checked out in the sandbox"
     return 0
   fi
   # The fix workspace is a clone with the same history, so a session can run `git show` on the commit.
-  if ! docker exec --user node -e BRANCH "$SANDBOX_NAME" bash -c '
+  if ! docker exec --user node -e BRANCH "${SANDBOX_GIT_ENV[@]}" "$SANDBOX_NAME" timeout "${SANDBOX_GIT_TIMEOUT:-600}" bash -c '
       set -e
       rm -rf /workspace/fix
       git clone -q --no-hardlinks --no-checkout /workspace/repo /workspace/fix
@@ -895,7 +923,7 @@ review_branch() {
     return 0
   fi
   # Global, read by the fix stage: the commit every fix of this branch is written against.
-  FIX_HEAD=$(docker exec --user node -w /workspace/fix "$SANDBOX_NAME" git rev-parse HEAD | tr -d '\r')
+  FIX_HEAD=$(docker exec --user node -w /workspace/fix "${SANDBOX_GIT_ENV[@]}" "$SANDBOX_NAME" timeout "${SANDBOX_GIT_TIMEOUT:-600}" git rev-parse HEAD | tr -d '\r') || FIX_HEAD=""
   if ! [[ "$FIX_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
     echo "::warning::Could not read the head of the fix workspace for $BRANCH"
     _weekly_notice "weekly review skipped $BRANCH: the fix workspace head could not be read"
