@@ -196,6 +196,12 @@ jobs:
         env:
           REF_NAME: ${{ github.ref_name }}
           GITEA_TOKEN: ${{ secrets.PAT_GITEA_TOKEN }}
+          # Matched case-insensitively; empty checks out the whole tree.
+          REVIEW_SKIP_EXTENSIONS: >-
+            png jpg jpeg gif webp avif bmp ico tif tiff psd
+            mp4 webm mov avi mkv mp3 wav ogg
+            zip rar 7z gz tgz bz2 xz jar
+            pdf woff woff2 ttf otf eot
         run: |
           set -euo pipefail
           git config --global credential.helper '!f(){ echo "username=oauth2"; echo "password=$GITEA_TOKEN"; }; f'
@@ -205,7 +211,17 @@ jobs:
             mkdir repo
             exit 0
           fi
-          git clone "https://$GITEA_HOST/$ORG_NAME/$REPO_NAME" repo
+          git clone --no-checkout "https://$GITEA_HOST/$ORG_NAME/$REPO_NAME" repo
+          # Leave binary assets out of the working tree (the review reads text, and diffs come from the object store): onlyoffice.com's tree shrinks from 2.2 GB to 0.2 GB, here and in the sandbox copy.
+          SPARSE_PATTERNS=('/*')
+          for ext in $REVIEW_SKIP_EXTENSIONS; do
+            # shellcheck disable=SC2001 # bash expansion has no per-character upper case for a [xX] class
+            SPARSE_PATTERNS+=("!*.$(sed 's/[a-z]/[&\U&]/g' <<< "$ext")")
+          done
+          if [ "${#SPARSE_PATTERNS[@]}" -gt 1 ] && ! git -C repo sparse-checkout set --no-cone "${SPARSE_PATTERNS[@]}"; then
+            echo "::warning::Sparse checkout failed (git $(git --version | cut -d' ' -f3) - --no-cone needs 2.35) - checking out the whole tree"
+            git -C repo sparse-checkout disable 2>/dev/null || true
+          fi
           # Fetch by PR number, not $PR_BRANCH: head.ref is unreliable for fork PRs and deleted/renamed branches - pull/<N>/head always exists.
           if ! git -C repo fetch origin "pull/$PR_NUMBER/head"; then
             echo "::error::Could not fetch pull/$PR_NUMBER/head from $ORG_NAME/$REPO_NAME - the PR ref no longer exists on the remote"

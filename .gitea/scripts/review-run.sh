@@ -935,28 +935,104 @@ cleanup_sandbox() {
   docker network rm "$NET_NAME" > /dev/null 2>&1 || true
 }
 
-# Resolves the host path backing $PWD via self-inspect (docker run -v resolves on the HOST under DooD); sets HOST_OUTPUT_DIR empty if unresolved, so callers fall back to docker cp.
-resolve_host_output_dir() {
-  HOST_OUTPUT_DIR=""
-  # Self-inspect by container ID, not hostname: this runner sets a custom --hostname unrelated to the container's real ID, so `docker inspect "$(hostname)"` never matched - the cgroup path always encodes the real ID regardless of hostname.
-  local SELF_ID
+# Resolves the host path of $PWD via self-inspect (-v resolves on the HOST under DooD) into HOST_PWD and HOST_REPO_OBJECTS; empty means the whole clone is copied.
+resolve_host_paths() {
+  HOST_PWD=""
+  HOST_REPO_OBJECTS=""
+  # Self-inspect by container ID, never by hostname: this runner sets a custom --hostname, which could even name another container.
+  local SELF_ID ID_SOURCE=cgroup
   SELF_ID=$(grep -oE '[0-9a-f]{64}' /proc/self/cgroup 2>/dev/null | head -1 || true)
-  [ -n "$SELF_ID" ] || SELF_ID="$(hostname)"
-  # `?` on `.[]`/`.Destination` skips anything non-iterable/non-object instead of erroring, so an unexpected `.Mounts` shape just yields no match.
-  local HOST_PWD
-  HOST_PWD=$(docker inspect "$SELF_ID" --format '{{json .Mounts}}' 2>/dev/null | jq -er --arg pwd "$PWD" '
-    [.[]? | select(.Destination? as $d | $pwd == $d or ($pwd | startswith($d + "/")))]
-    | sort_by(-(.Destination | length)) | .[0]
-    | if . then .Source + ($pwd | ltrimstr(.Destination)) else empty end
-  ' 2>/dev/null || true)
-  if [ -n "$HOST_PWD" ]; then
-    HOST_OUTPUT_DIR="$HOST_PWD/claude-output"
-  else
-    echo "::warning::Could not resolve the host path backing $PWD via docker inspect - using docker cp instead of a bind mount for /output"
+  # Under cgroup v2 /proc/self/cgroup is just "0::/", but Docker still bind-mounts /etc/hostname, /etc/hosts and /etc/resolv.conf from /var/lib/docker/containers/<id>/.
+  [ -n "$SELF_ID" ] || { ID_SOURCE=mountinfo; SELF_ID=$(grep -E ' /etc/(hostname|hosts|resolv\.conf) ' /proc/self/mountinfo 2>/dev/null | grep -oE '/containers/[0-9a-f]{64}/' | head -1 | grep -oE '[0-9a-f]{64}' || true); }
+  if [ -z "$SELF_ID" ]; then
+    echo "::warning::Could not find the job container's ID - copying the whole repository (with .git/objects) into the sandbox"
+    return 0
   fi
+  # `.Id == $id` rejects a prefix match on another container; `?` on `.[]`/`.Destination` turns an unexpected `.Mounts` shape into no match instead of an error.
+  HOST_PWD=$(docker inspect --type container "$SELF_ID" 2>/dev/null | jq -er --arg id "$SELF_ID" --arg pwd "$PWD" '
+    .[0] | select(.Id == $id) | .Mounts
+    | [.[]? | select(.Destination? as $d | $pwd == $d or ($pwd | startswith($d + "/")))]
+    | sort_by(-(.Destination | length)) | .[0]
+    | if . then .Destination as $d | .Source + ($pwd | ltrimstr($d)) else empty end
+  ' 2>/dev/null || true)
+  if [ -z "$HOST_PWD" ]; then
+    # Mount types and destinations only (no host paths), enough to tell a wrong container ID from an unexpected workspace layout.
+    local MOUNTS
+    MOUNTS=$(docker inspect --type container "$SELF_ID" --format '{{range .Mounts}}{{.Type}}:{{.Destination}} {{end}}' 2>&1 | head -c 300 || true)
+    echo "::warning::Could not resolve the host path backing $PWD via docker inspect (container ${SELF_ID:0:12} from $ID_SOURCE, mounts: ${MOUNTS:-none}) - copying the whole repository (with .git/objects) into the sandbox"
+    return 0
+  fi
+  echo "Host path of the job workspace resolved via container ${SELF_ID:0:12}"
+  [ -d repo/.git/objects ] && HOST_REPO_OBJECTS="$HOST_PWD/repo/.git/objects"
+  return 0
 }
 
-# Builds the isolated network + egress-restricted proxy + claude container, copies repo/review in, installs the CLI, hands it to the unprivileged "node" user. Expects NET_NAME/PROXY_NAME/SANDBOX_NAME/HOST_OUTPUT_DIR already set.
+# Starts the sandbox container; with HOST_REPO_OBJECTS the clone's object store is bind-mounted read-only at /repo-objects.
+start_sandbox_container() {
+  # The only bind mount, and read-only; outside /workspace on purpose, since `chown -R node:node /workspace` would fail on it. --mount (unlike -v) refuses a missing source instead of creating it on the host.
+  local MOUNT_ARGS=()
+  [ -n "$HOST_REPO_OBJECTS" ] && MOUNT_ARGS=(--mount "type=bind,src=$HOST_REPO_OBJECTS,dst=/repo-objects,readonly")
+  # Hardening. A review is untrusted-input processing by definition, so drop the default
+  # capability set and keep only what setup below actually needs: CHOWN/FOWNER/DAC_OVERRIDE for
+  # the `chown -R node:node` and npm's file-mode work as root. That still removes NET_RAW,
+  # MKNOD, SYS_CHROOT, KILL and friends. --pids-limit bounds a runaway (or deliberately
+  # fork-bombing) session to this container instead of the shared runner host.
+  # --memory is deliberately opt-in via $SANDBOX_MEMORY: an OOM kill has already been seen here
+  # live, so imposing a ceiling by default would make it more frequent, not less.
+  local HARDENING_ARGS=(
+    --cap-drop=ALL
+    --cap-add=CHOWN --cap-add=FOWNER --cap-add=DAC_OVERRIDE
+    --security-opt=no-new-privileges
+    --pids-limit="${SANDBOX_PIDS_LIMIT:-1024}"
+  )
+  [ -n "${SANDBOX_MEMORY:-}" ] && HARDENING_ARGS+=(--memory="$SANDBOX_MEMORY")
+
+  docker run -d --name "$SANDBOX_NAME" --network "$NET_NAME" \
+    "${MOUNT_ARGS[@]}" \
+    "${HARDENING_ARGS[@]}" \
+    -e ANTHROPIC_API_KEY \
+    -e CLAUDE_CODE_VERSION \
+    -e CLAUDE_MODEL \
+    -e CLAUDE_EFFORT \
+    -e CLAUDE_MAX_BUDGET_USD \
+    -e CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+    -e "HTTP_PROXY=http://$PROXY_NAME:3128" \
+    -e "HTTPS_PROXY=http://$PROXY_NAME:3128" \
+    -e "http_proxy=http://$PROXY_NAME:3128" \
+    -e "https_proxy=http://$PROXY_NAME:3128" \
+    -e NO_PROXY=localhost,127.0.0.1 \
+    -w /workspace \
+    node:24 sleep infinity > /dev/null
+  docker exec "$SANDBOX_NAME" mkdir -p /workspace /output
+}
+
+# Copies repo/ minus .git/objects into /workspace and points git at /repo-objects through alternates; fails unless the session's user can read the review range that way.
+copy_repo_with_objects_mount() {
+  OBJECTS_CHECK_ERROR=""
+  if ! { tar -C repo --exclude=./.git/objects -cf - . | docker cp - "$SANDBOX_NAME":/workspace/ \
+      && docker exec "$SANDBOX_NAME" sh -c 'mkdir -p /workspace/.git/objects/info /workspace/.git/objects/pack && echo /repo-objects > /workspace/.git/objects/info/alternates'; }; then
+    OBJECTS_CHECK_ERROR="copy into the sandbox failed"
+    return 1
+  fi
+  # Hand /workspace to node first (the only chown of it on this path), so the probe sees what the session will see.
+  docker exec "$SANDBOX_NAME" chown -R node:node /workspace || { OBJECTS_CHECK_ERROR="chown of /workspace failed"; return 1; }
+  local err
+  err=$(docker exec --user node "$SANDBOX_NAME" git -c safe.directory='*' -C /workspace diff --stat "origin/$BASE_BRANCH...HEAD" 2>&1 > /dev/null) && return 0
+  OBJECTS_CHECK_ERROR=$(tail -n 1 <<< "$err" | cut -c1-200)
+  return 1
+}
+
+# Copies a regular file out of the sandbox's /output into claude-output/. docker cp also works on a stopped (cancelled) sandbox; a symlink the session planted is dropped, as docker cp copies it as a link that would point at a job file.
+copy_sandbox_output() {
+  local tmp
+  tmp=$(mktemp -d)
+  if docker cp "$SANDBOX_NAME":"/output/$1" "$tmp/$1" 2>/dev/null && [ -f "$tmp/$1" ] && [ ! -L "$tmp/$1" ]; then
+    mv -f "$tmp/$1" "claude-output/$1"
+  fi
+  rm -rf "$tmp"
+}
+
+# Builds the isolated network + egress-restricted proxy + claude container, copies repo/review in, installs the CLI, hands it to the unprivileged "node" user. Expects NET_NAME/PROXY_NAME/SANDBOX_NAME/HOST_REPO_OBJECTS already set.
 setup_sandbox() {
   docker network create --internal "$NET_NAME" > /dev/null
   mkdir -p /tmp/squid
@@ -991,51 +1067,33 @@ EOF
     sleep 2
   fi
 
-  # /output is the ONLY bind mount into the sandbox (when HOST_OUTPUT_DIR resolved) - a dedicated empty dir, not the job's real workspace; falls back to no mount (docker cp afterward) otherwise.
-  local OUTPUT_MOUNT_ARGS=()
-  [ -n "$HOST_OUTPUT_DIR" ] && OUTPUT_MOUNT_ARGS=(-v "$HOST_OUTPUT_DIR:/output")
-  # Hardening. A review is untrusted-input processing by definition, so drop the default
-  # capability set and keep only what setup below actually needs: CHOWN/FOWNER/DAC_OVERRIDE for
-  # the `chown -R node:node` and npm's file-mode work as root. That still removes NET_RAW,
-  # MKNOD, SYS_CHROOT, KILL and friends. --pids-limit bounds a runaway (or deliberately
-  # fork-bombing) session to this container instead of the shared runner host.
-  # --memory is deliberately opt-in via $SANDBOX_MEMORY: an OOM kill has already been seen here
-  # live, so imposing a ceiling by default would make it more frequent, not less.
-  local HARDENING_ARGS=(
-    --cap-drop=ALL
-    --cap-add=CHOWN --cap-add=FOWNER --cap-add=DAC_OVERRIDE
-    --security-opt=no-new-privileges
-    --pids-limit="${SANDBOX_PIDS_LIMIT:-1024}"
-  )
-  [ -n "${SANDBOX_MEMORY:-}" ] && HARDENING_ARGS+=(--memory="$SANDBOX_MEMORY")
-
-  docker run -d --name "$SANDBOX_NAME" --network "$NET_NAME" \
-    "${OUTPUT_MOUNT_ARGS[@]}" \
-    "${HARDENING_ARGS[@]}" \
-    -e ANTHROPIC_API_KEY \
-    -e CLAUDE_CODE_VERSION \
-    -e CLAUDE_MODEL \
-    -e CLAUDE_EFFORT \
-    -e CLAUDE_MAX_BUDGET_USD \
-    -e CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
-    -e "HTTP_PROXY=http://$PROXY_NAME:3128" \
-    -e "HTTPS_PROXY=http://$PROXY_NAME:3128" \
-    -e "http_proxy=http://$PROXY_NAME:3128" \
-    -e "https_proxy=http://$PROXY_NAME:3128" \
-    -e NO_PROXY=localhost,127.0.0.1 \
-    -w /workspace \
-    node:24 sleep infinity > /dev/null
-
-  docker exec "$SANDBOX_NAME" mkdir -p /workspace /output
-  docker cp repo/. "$SANDBOX_NAME":/workspace/
+  local STARTED=false
+  if [ -n "$HOST_REPO_OBJECTS" ]; then
+    OBJECTS_CHECK_ERROR="the sandbox did not start with the mount"
+    if start_sandbox_container && copy_repo_with_objects_mount; then
+      STARTED=true
+      echo "Repository copied without .git/objects ($(du -sh repo/.git/objects 2>/dev/null | cut -f1) read through a read-only mount)"
+    else
+      # A fresh container without the mount, so a store that failed the check is never left reachable from the session.
+      echo "::warning::The read-only git objects mount did not work (${OBJECTS_CHECK_ERROR:-no reason}) - recreating the sandbox without it and copying the whole repository"
+      docker rm -f "$SANDBOX_NAME" > /dev/null 2>&1 || true
+      HOST_REPO_OBJECTS=""
+    fi
+  fi
+  if [ "$STARTED" = false ]; then
+    start_sandbox_container
+    docker cp repo/. "$SANDBOX_NAME":/workspace/
+    # The mount path already handed /workspace to node before its probe.
+    docker exec "$SANDBOX_NAME" chown -R node:node /workspace
+  fi
   # REVIEW.md does `Read ../review/UNCOVERED-REVIEW.md` relative to /workspace, so review/ has to be copied in too, as a sibling, or that Read fails.
   docker cp review/. "$SANDBOX_NAME":/review/
   echo "Files inside container: $(docker exec "$SANDBOX_NAME" sh -c 'find /workspace -type f | wc -l')"
 
   docker exec "$SANDBOX_NAME" npm install -g --no-fund --no-audit --no-update-notifier --loglevel=error "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION:-latest}"
   docker exec "$SANDBOX_NAME" sh -c 'echo "Running review with model: $CLAUDE_MODEL, effort: $CLAUDE_EFFORT (claude-code $(claude --version || echo unknown))"'
-  # --dangerously-skip-permissions refuses to run as root, and docker cp leaves files root-owned - hand them to the built-in unprivileged "node" user.
-  docker exec "$SANDBOX_NAME" chown -R node:node /workspace /output
+  # --dangerously-skip-permissions refuses to run as root, and docker cp leaves files root-owned - /workspace went to the built-in unprivileged "node" user above, /output goes here.
+  docker exec "$SANDBOX_NAME" chown -R node:node /output
   # Pre-accept the trust dialog for /workspace as the node user - otherwise the CLI ignores the reviewed repo's own .claude/settings.json permissions.allow/additionalDirectories entries and warns about it (moot for permissions.allow under --dangerously-skip-permissions, but additionalDirectories genuinely affects file-tool scope).
   echo '{"projects":{"/workspace":{"hasTrustDialogAccepted":true}}}' > /tmp/claude-trust.json
   docker cp /tmp/claude-trust.json "$SANDBOX_NAME":/home/node/.claude.json
@@ -1103,18 +1161,15 @@ run_claude_attempt() {
     echo "::error::Review hit the ${time_limit}s CLI timeout - raise REVIEW_CLI_TIMEOUT or lower the effort"
   fi
   trap 'exit 143' TERM; trap 'exit 130' INT
-  # If /output was bind-mounted from $HOST_OUTPUT_DIR, both sides already see the same files - no docker cp needed.
-  if [ -z "$HOST_OUTPUT_DIR" ]; then
-    docker cp "$SANDBOX_NAME":/output/claude-output.json ./claude-output/claude-output.json 2>/dev/null || true
-    docker cp "$SANDBOX_NAME":/output/claude-debug.log ./claude-output/claude-debug.log 2>/dev/null || true
-  fi
+  copy_sandbox_output claude-output.json
+  copy_sandbox_output claude-debug.log
   [ -s claude-output/claude-output.json ] || echo '{}' > claude-output/claude-output.json
   report_session_phases
   return "$rc"
 }
 
 # Copies the CLI's session transcripts out of the sandbox and logs the session's time, tokens and cost per phase
-# (review-tools.py phases). Kept outside claude-output/, which a retry's sandbox sees as /output, and never uploaded:
+# (review-tools.py phases). Kept outside claude-output/ so it is never uploaded:
 # a transcript holds whatever the session read or ran. Never fails the step.
 report_session_phases() {
   rm -rf review-transcripts && mkdir -p review-transcripts
@@ -1122,6 +1177,8 @@ report_session_phases() {
     echo "::warning::No session transcript in the sandbox - phase breakdown skipped"
     return 0
   fi
+  # docker cp keeps symlinks the session may have planted; the readers below must never follow one to a job file.
+  find review-transcripts -mindepth 1 ! -type f ! -type d -delete 2>/dev/null || true
   python3 .gitea/scripts/review-tools.py phases review-transcripts \
     --cli-output claude-output/claude-output.json --json claude-output/phases.json || true
 }
@@ -1162,7 +1219,9 @@ run_claude_review() {
         echo "::warning::Temporary Claude API error - retrying once in 30s with ${time_left}s and \$$budget_left left"
         # Keep the first session's debug log apart, the retry writes its own.
         docker exec "$SANDBOX_NAME" mv /output/claude-debug.log /output/claude-debug-attempt1.log 2>/dev/null || true
-        [ -n "$HOST_OUTPUT_DIR" ] || docker cp "$SANDBOX_NAME":/output/claude-debug-attempt1.log ./claude-output/ 2>/dev/null || true
+        copy_sandbox_output claude-debug-attempt1.log
+        # The host copy of claude-debug.log is still attempt 1's; empty it so it cannot pass for the retry's log.
+        : > claude-output/claude-debug.log
         mv claude-output/phases.json claude-output/phases-attempt1.json 2>/dev/null || true
         sleep 30
         attempt=2
@@ -1202,7 +1261,8 @@ EOF
   cp claude-output/claude-output.json "$first"
   # The resumed part writes its own debug log; keep the first one apart, as a retry does.
   docker exec "$SANDBOX_NAME" mv /output/claude-debug.log /output/claude-debug-before-reminder.log 2>/dev/null || true
-  [ -n "$HOST_OUTPUT_DIR" ] || docker cp "$SANDBOX_NAME":/output/claude-debug-before-reminder.log ./claude-output/ 2>/dev/null || true
+  copy_sandbox_output claude-debug-before-reminder.log
+  : > claude-output/claude-debug.log
   echo "Resuming the session once to run them, with ${time_left}s and \$$budget_left left"
   run_claude_attempt "$time_left" "$budget_left" "$session_id" || rc=$?
   if [ "$rc" -eq 0 ] && jq -e '.is_error == false and ((.result // "") | length > 0)' claude-output/claude-output.json > /dev/null 2>&1; then
@@ -1337,7 +1397,7 @@ review_sandbox_step() {
   trap 'exit 143' TERM; trap 'exit 130' INT
   cleanup_sandbox
 
-  resolve_host_output_dir
+  resolve_host_paths
   setup_sandbox
   run_claude_review
   summarize_claude_review
