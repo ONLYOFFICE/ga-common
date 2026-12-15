@@ -296,6 +296,22 @@ carry_over_statuses() {
   done
 }
 
+# The files the job itself writes into the PR's checkout. A PR can commit any of these names as a symlink, and writing
+# through one (to ../.gitea/scripts/review-run.sh, say) would overwrite ga-common's own scripts, which later steps run with GITEA_TOKEN.
+REVIEW_GENERATED_FILES=(pr.diff pr-files.md previous-claude-output.md previous-state.json review-comment-id
+  comment-updated-at.txt previous-sha.txt claude-prompt.txt delta.diff)
+
+# Removes those names from repo/ before the first write, whatever the PR made of them (a symlink, a directory, a FIFO).
+drop_generated_names() {
+  local name
+  for name in "${REVIEW_GENERATED_FILES[@]}"; do
+    if [ -e "repo/$name" ] || [ -L "repo/$name" ]; then
+      echo "::warning::The PR holds repo/$name, a name this job writes itself - removed from the checkout before the review"
+      rm -rf -- "repo/$name"
+    fi
+  done
+}
+
 # ---------------------------------------------------------------------------
 # Fetches the diff, builds the prompt. Produces repo/pr.diff, claude-prompt.txt,
 # previous-state.json, review-comment-id, and pr-files.md for large diffs.
@@ -1405,8 +1421,9 @@ review_sandbox_step() {
 
 review_main() {
   case "${1:-}" in
-    prepare)        prepare_review_context ;;
-    fetch-diff)     fetch_pr_diff_only ;;
+    # The first steps to write into repo/ (only one of them runs per job): nothing the PR committed there may be written through.
+    prepare)        drop_generated_names; prepare_review_context ;;
+    fetch-diff)     drop_generated_names; fetch_pr_diff_only ;;
     skip-notice)    post_skip_notice ;;
     english-check)  check_english_comments ;;
     sandbox)        review_sandbox_step ;;
