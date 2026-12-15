@@ -69,6 +69,10 @@ env:
   # `force` (the /review comment, or a manual run) overrides it.
   SKIP_REVIEW_MERGES: 'release/*>*,hotfix/*>*,develop>*,renovate/*>*'
   SKIP_REVIEW_CONTACT: '@evgeniy-antonyuk'
+  # The review method (review-run.sh fetch_review_method): the common:claude-review skill, read from master on every run, so a local review and this one follow the same text.
+  REVIEW_METHOD_REPO: 'ONLYOFFICE/maintainer-claude-skills'
+  REVIEW_METHOD_REF: 'master'  # a branch or tag (git clone --branch), not a commit SHA
+  REVIEW_METHOD_PATH: 'plugins/common/skills/claude-review/references/review.md'
 
 concurrency:
   group: Claude-Review-${{ inputs.pr_url }}

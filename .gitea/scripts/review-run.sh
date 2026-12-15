@@ -313,6 +313,73 @@ drop_generated_names() {
 }
 
 # ---------------------------------------------------------------------------
+# The review method (principles, steps, severity, own checks) is the common:claude-review skill of maintainer-claude-skills,
+# the same file a local review follows. It is read from that repository's master on every run and inserted into the prompt
+# at the REVIEW_METHOD_MARKER line of review/REVIEW.md; REVIEW.md keeps the PR context, the pipeline inputs and the output contract.
+# ---------------------------------------------------------------------------
+REVIEW_METHOD_MARKER='<!-- REVIEW-METHOD -->'
+
+# Writes the method to review-method.md (outside repo/, so the PR cannot plant that name). Fails the step when it cannot.
+# Called as `fetch_review_method || return 1`, where errexit is off inside, so every command checks its own status.
+fetch_review_method() {
+  local repo="${REVIEW_METHOD_REPO:-ONLYOFFICE/maintainer-claude-skills}" ref="${REVIEW_METHOD_REF:-master}"
+  local path="${REVIEW_METHOD_PATH:-plugins/common/skills/claude-review/references/review.md}" attempt entry size
+  rm -rf review-method review-method.md review-method-clone.log
+  for attempt in 1 2; do
+    # Through the job's credential helper (GITEA_TOKEN): this Gitea requires sign-in even for repositories that are not private.
+    if timeout 120 git clone --quiet --depth 1 --no-checkout --branch "$ref" "https://$GITEA_HOST/$repo" review-method \
+        2> review-method-clone.log; then
+      break
+    fi
+    rm -rf review-method
+    [ "$attempt" = 2 ] || sleep 5
+  done
+  if [ ! -d review-method ]; then
+    echo "::error::Could not clone $repo ($ref) for the review method: $(tail -n 1 review-method-clone.log 2>/dev/null)"
+    return 1
+  fi
+  rm -f review-method-clone.log
+  # A blob of a regular file only: a symlink would come back as its target path, a missing path as nothing.
+  entry=$(git -C review-method ls-tree HEAD -- "$path") || { echo "::error::git ls-tree failed in $repo"; return 1; }
+  if [ "${entry%% *}" != "100644" ] && [ "${entry%% *}" != "100755" ]; then
+    echo "::error::$repo:$path is not a regular file on $ref (ls-tree: ${entry:-nothing})"
+    return 1
+  fi
+  size=$(git -C review-method cat-file -s "HEAD:$path") || { echo "::error::git cat-file failed for $repo:$path"; return 1; }
+  if ! [[ "$size" =~ ^[0-9]+$ ]] || [ "$size" -lt 1000 ] || [ "$size" -gt 200000 ]; then
+    echo "::error::$repo:$path is $size bytes - expected 1 KB to 200 KB, refusing it as the review method"
+    return 1
+  fi
+  if ! git -C review-method show "HEAD:$path" > review-method.md || [ "$(wc -c < review-method.md)" -ne "$size" ]; then
+    echo "::error::Could not read $repo:$path"
+    return 1
+  fi
+  echo "Review method: $repo@$(git -C review-method rev-parse --short=10 HEAD) $path ($(wc -l < review-method.md | tr -d ' ') lines)"
+  rm -rf review-method
+}
+
+# Replaces the marker line of the rendered prompt ($1) with review-method.md; the method text is never passed through envsubst.
+# The temp file lives outside repo/: a PR could commit any name there as a symlink into ga-common's scripts.
+insert_review_method() {
+  local prompt="$1" count tmp
+  count=$(grep -cxF "$REVIEW_METHOD_MARKER" "$prompt" || true)
+  if [ "$count" != 1 ]; then
+    echo "::error::review/REVIEW.md must hold the line $REVIEW_METHOD_MARKER exactly once (found $count)"
+    return 1
+  fi
+  tmp=$(mktemp "$PWD/.claude-prompt.XXXXXX") || return 1
+  # A read error of getline (-1) fails the step instead of dropping the method silently.
+  if ! MARKER="$REVIEW_METHOD_MARKER" METHOD=review-method.md awk '
+    $0 == ENVIRON["MARKER"] { while ((rc = (getline line < ENVIRON["METHOD"])) > 0) print line; if (rc < 0) exit 2; close(ENVIRON["METHOD"]); next }
+    { print }' "$prompt" > "$tmp"; then
+    echo "::error::Could not insert the review method into the prompt"
+    rm -f "$tmp"
+    return 1
+  fi
+  mv -fT "$tmp" "$prompt" || { rm -f "$tmp"; return 1; }
+}
+
+# ---------------------------------------------------------------------------
 # Fetches the diff, builds the prompt. Produces repo/pr.diff, claude-prompt.txt,
 # previous-state.json, review-comment-id, and pr-files.md for large diffs.
 # ---------------------------------------------------------------------------
@@ -655,6 +722,8 @@ prepare_review_context() {
   PR_BRANCH="$PR_BRANCH_SAFE" BASE_BRANCH="$BASE_BRANCH_SAFE" \
     envsubst '$BASE_BRANCH $ORG_NAME $REPO_NAME $PR_NUMBER $PR_BRANCH $PR_TITLE $PR_AUTHOR $PR_BODY $PR_ADDITIONS $PR_DELETIONS $COMMIT_MESSAGES $BUGZILLA_CONTEXT $REVIEW_DISCUSSION $PREVIOUS_SHA $REVIEW_RANGE' \
     < review/REVIEW.md > repo/claude-prompt.txt
+  fetch_review_method || return 1
+  insert_review_method repo/claude-prompt.txt || return 1
   echo "Prompt (pre-diff): $(wc -l < repo/claude-prompt.txt) lines / $(wc -c < repo/claude-prompt.txt) bytes"
 
   # --- inline previous review: numbered open findings only, not the full prior comment ---
@@ -689,7 +758,7 @@ prepare_review_context() {
     DELTA_LINES=$(wc -l < repo/delta.diff 2>/dev/null | tr -d ' '); DELTA_BYTES=$(wc -c < repo/delta.diff 2>/dev/null | tr -d ' ')
     if [ -n "$DELTA_LINES" ] && [ "$DELTA_LINES" -gt 0 ]; then
       # This block is reasoning context only - /code-review and /security-review get their scope
-      # from the $PREVIOUS_SHA...HEAD skill argument (step 2 in REVIEW.md), not from this text - so
+      # from the $PREVIOUS_SHA...HEAD skill argument ($REVIEW_RANGE in REVIEW.md, applied by the review method's own /code-review invocation), not from this text - so
       # a stale PREVIOUS_SHA (idle PR, rebase) producing a huge delta is capped the same as pr.diff
       # itself, not inlined in full.
       if [ "$DELTA_LINES" -gt 6000 ] || [ "$DELTA_BYTES" -gt 1000000 ]; then
@@ -1119,7 +1188,7 @@ EOF
     # The mount path already handed /workspace to node before its probe.
     docker exec "$SANDBOX_NAME" chown -R node:node /workspace
   fi
-  # REVIEW.md does `Read ../review/UNCOVERED-REVIEW.md` relative to /workspace, so review/ has to be copied in too, as a sibling, or that Read fails.
+  # review/ holds review-schema.json, which run_claude_attempt passes to --json-schema from /review.
   docker cp review/. "$SANDBOX_NAME":/review/
   # The prompts live in root-owned /review: node can neither swap one for a FIFO before a retry or a resume nor plant a symlink that docker cp would follow.
   docker cp repo/claude-prompt.txt "$SANDBOX_NAME":/review/claude-prompt.txt
