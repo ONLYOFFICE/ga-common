@@ -1040,12 +1040,29 @@ copy_repo_with_objects_mount() {
 
 # Copies a regular file out of the sandbox's /output into claude-output/. docker cp also works on a stopped (cancelled) sandbox; a symlink the session planted is dropped, as docker cp copies it as a link that would point at a job file.
 copy_sandbox_output() {
-  local tmp
-  tmp=$(mktemp -d)
-  if docker cp "$SANDBOX_NAME":"/output/$1" "$tmp/$1" 2>/dev/null && [ -f "$tmp/$1" ] && [ ! -L "$tmp/$1" ]; then
-    mv -f "$tmp/$1" "claude-output/$1"
+  local tmp listing
+  tmp=$(mktemp "$PWD/.fetch.XXXXXX") || return 0
+  # docker cp as a tar stream capped at 500 MB: a planted directory of many or sparse files never lands on the runner's disk,
+  # and only an archive holding exactly one regular file is unpacked, to stdout, so no path or link from it is ever created.
+  docker cp "$SANDBOX_NAME":"/output/$1" - 2>/dev/null | head -c 524288000 > "$tmp" || true
+  listing=$(tar -tvf "$tmp" 2>/dev/null) || listing=""
+  if [ -n "$listing" ] && [ "$(wc -l <<< "$listing")" -eq 1 ] && [[ "$listing" == -* ]]; then
+    tar -xOf "$tmp" > "$tmp.out" 2>/dev/null && mv -f "$tmp.out" "claude-output/$1"
   fi
-  rm -rf "$tmp"
+  rm -f "$tmp" "$tmp.out"
+  return 0
+}
+
+# Kills every process left running as node; as node, since the sandbox's root has no CAP_KILL, and kill -1 spares only the calling shell.
+stop_sandbox_leftovers() {
+  docker exec --user node "$SANDBOX_NAME" sh -c 'kill -9 -1 2>/dev/null; exit 0' > /dev/null 2>&1 || true
+}
+
+# Clears the /output paths a session is about to open: a FIFO left there would block its open() forever, so leftovers are stopped first and the paths removed as root.
+clear_sandbox_output() {
+  stop_sandbox_leftovers
+  # Time-limited: a session can leave a tree of millions of entries.
+  docker exec -w /output "$SANDBOX_NAME" timeout 120 rm -rf -- "$@" > /dev/null 2>&1 || true
 }
 
 # Builds the isolated network + egress-restricted proxy + claude container, copies repo/review in, installs the CLI, hands it to the unprivileged "node" user. Expects NET_NAME/PROXY_NAME/SANDBOX_NAME/HOST_REPO_OBJECTS already set.
@@ -1104,6 +1121,11 @@ EOF
   fi
   # REVIEW.md does `Read ../review/UNCOVERED-REVIEW.md` relative to /workspace, so review/ has to be copied in too, as a sibling, or that Read fails.
   docker cp review/. "$SANDBOX_NAME":/review/
+  # The prompts live in root-owned /review: node can neither swap one for a FIFO before a retry or a resume nor plant a symlink that docker cp would follow.
+  docker cp repo/claude-prompt.txt "$SANDBOX_NAME":/review/claude-prompt.txt
+  docker exec "$SANDBOX_NAME" chmod 644 /review/claude-prompt.txt
+  # The copy that came in with repo/ is node-writable and read by nothing: removed so no stale prompt is left to tamper with.
+  docker exec "$SANDBOX_NAME" rm -f /workspace/claude-prompt.txt
   echo "Files inside container: $(docker exec "$SANDBOX_NAME" sh -c 'find /workspace -type f | wc -l')"
 
   docker exec "$SANDBOX_NAME" npm install -g --no-fund --no-audit --no-update-notifier --loglevel=error "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION:-latest}"
@@ -1138,28 +1160,29 @@ classify_review_failure() {
 }
 
 # One claude -p session in the sandbox. Arguments: CLI timeout in seconds, budget in USD, and optionally a session id to
-# resume with /workspace/claude-reminder.txt as the prompt (ensure_review_skills). Returns the session's exit code.
+# resume with /review/claude-reminder.txt as the prompt (ensure_review_skills). Returns the session's exit code.
 run_claude_attempt() {
   local time_limit="$1" budget="$2" resume_session="${3:-}" rc=0
   # --max-budget-usd bounds cost, the timeout bounds wall-clock, and --debug-file is uploaded by the next step for post-mortem.
   # --disallowedTools Task: full access is a sandbox-safety call, not a cost one - a spawned subagent
   # starts with a fresh context instead of reusing the cheap cached one, and this trades money for wall-clock
   # (confirmed live: a 2-level-deep subagent fork drove one review's cost to $4.70 vs. the usual $0.15-0.30).
-  docker exec --user node -w /workspace -e "REVIEW_CLI_TIMEOUT=$time_limit" -e "CLAUDE_MAX_BUDGET_USD=$budget" \
-    -e "RESUME_SESSION=$resume_session" "$SANDBOX_NAME" bash -c '
+  # timeout inside the container, mirroring triage-run.sh: without it a hung session sits
+  # there until the job timeout kills the whole runner, and that kill takes the step log and
+  # every later step with it - including the notify step, so the failure is never reported.
+  # An exit 124 is a clean step failure that the reporting and notify steps still get to see.
+  # It wraps bash, not only claude: the redirects are opened before claude starts, and a FIFO there would block with no limit.
+  clear_sandbox_output claude-output.json claude-debug.log
+  docker exec --user node -w /workspace -e "CLAUDE_MAX_BUDGET_USD=$budget" \
+    -e "RESUME_SESSION=$resume_session" "$SANDBOX_NAME" timeout "$time_limit" bash -c '
     set -euo pipefail
-    resume_args=() prompt_file=claude-prompt.txt
-    if [ -n "${RESUME_SESSION:-}" ]; then resume_args=(--resume "$RESUME_SESSION"); prompt_file=claude-reminder.txt; fi
-    # timeout inside the container, mirroring triage-run.sh: without it a hung session sits
-    # there until the job timeout kills the whole runner, and that kill takes the step log and
-    # every later step with it - including the notify step, so the failure is never reported.
-    # An exit 124 is a clean step failure that the reporting and notify steps still get to see.
+    resume_args=() prompt_file=/review/claude-prompt.txt
+    if [ -n "${RESUME_SESSION:-}" ]; then resume_args=(--resume "$RESUME_SESSION"); prompt_file=/review/claude-reminder.txt; fi
     # Forces the final answer to validate against review-schema.json - the CLI re-prompts the model
     # on a mismatch instead of silently accepting whatever text it stopped on (confirmed live: a
     # session that ended right after a Skill call left .result holding that skills raw output, no
     # JSON at all - common.py extract-json caught it, but only after the fact, with no chance to self-correct).
-    timeout "${REVIEW_CLI_TIMEOUT:-900}" \
-    claude -p "${resume_args[@]}" --model "$CLAUDE_MODEL" --effort "$CLAUDE_EFFORT" --max-budget-usd "$CLAUDE_MAX_BUDGET_USD" \
+    exec claude -p "${resume_args[@]}" --model "$CLAUDE_MODEL" --effort "$CLAUDE_EFFORT" --max-budget-usd "$CLAUDE_MAX_BUDGET_USD" \
       --debug-file /output/claude-debug.log --output-format json --dangerously-skip-permissions --permission-prompts none \
       --disallowedTools "Task" \
       --json-schema "$(cat /review/review-schema.json)" \
@@ -1177,6 +1200,8 @@ run_claude_attempt() {
     echo "::error::Review hit the ${time_limit}s CLI timeout - raise REVIEW_CLI_TIMEOUT or lower the effort"
   fi
   trap 'exit 143' TERM; trap 'exit 130' INT
+  # Nothing the session started may outlive it: a retry or a resume runs in the same container.
+  stop_sandbox_leftovers
   copy_sandbox_output claude-output.json
   copy_sandbox_output claude-debug.log
   [ -s claude-output/claude-output.json ] || echo '{}' > claude-output/claude-output.json
@@ -1189,6 +1214,19 @@ run_claude_attempt() {
 # a transcript holds whatever the session read or ran. Never fails the step.
 report_session_phases() {
   rm -rf review-transcripts && mkdir -p review-transcripts
+  # The session can bloat its own transcript directory. It is measured as a tar stream capped at 500 MB (docker cp works
+  # on a sandbox stopped by a cancel too), and one that reaches the cap or holds over 50000 entries is not copied to the runner.
+  # The cap is checked by size: GNU tar can list an archive cut at a header boundary without an error.
+  local probe bytes entries
+  probe=$(mktemp "$PWD/.fetch.XXXXXX") || return 0
+  docker cp "$SANDBOX_NAME":/home/node/.claude/projects/. - 2>/dev/null | head -c 524288000 > "$probe" || true
+  bytes=$(wc -c < "$probe")
+  entries=$(tar -tf "$probe" 2>/dev/null | wc -l) || entries=""
+  rm -f "$probe"
+  if [ "$bytes" -ge 524288000 ] || [ -z "$entries" ] || [ "$entries" -gt 50000 ]; then
+    echo "::warning::Session transcripts too large or unreadable ($bytes bytes, ${entries:-unreadable} entries) - phase breakdown skipped"
+    return 0
+  fi
   if ! docker cp "$SANDBOX_NAME":/home/node/.claude/projects/. review-transcripts/ 2>/dev/null; then
     echo "::warning::No session transcript in the sandbox - phase breakdown skipped"
     return 0
@@ -1233,10 +1271,9 @@ run_claude_review() {
       budget_left=$(awk -v total="$budget_left" -v spent="$cost" 'BEGIN { printf "%.2f", total - spent }')
       if [ "$time_left" -ge 300 ] && awk -v left="$budget_left" 'BEGIN { exit !(left >= 1) }'; then
         echo "::warning::Temporary Claude API error - retrying once in 30s with ${time_left}s and \$$budget_left left"
-        # Keep the first session's debug log apart, the retry writes its own.
-        docker exec "$SANDBOX_NAME" mv /output/claude-debug.log /output/claude-debug-attempt1.log 2>/dev/null || true
-        copy_sandbox_output claude-debug-attempt1.log
-        # The host copy of claude-debug.log is still attempt 1's; empty it so it cannot pass for the retry's log.
+        # Keep the first session's debug log apart, the retry writes its own: the host copy is attempt 1's, renamed on the
+        # runner (root never moves files the session could have replaced in /output), then emptied so it cannot pass for the retry's log.
+        [ ! -s claude-output/claude-debug.log ] || mv -f claude-output/claude-debug.log claude-output/claude-debug-attempt1.log
         : > claude-output/claude-debug.log
         mv claude-output/phases.json claude-output/phases-attempt1.json 2>/dev/null || true
         sleep 30
@@ -1272,12 +1309,11 @@ ensure_review_skills() {
   cat > /tmp/claude-reminder.txt << EOF
 You gave your final answer without running $skills. The review instructions require both /code-review and /security-review in every session, whatever the size of the diff. Run $skills now exactly as the instructions say (/code-review with the range given there, /security-review with no argument), merge what they find into your review, and end with the complete final JSON object again, in the same format as before.
 EOF
-  docker cp /tmp/claude-reminder.txt "$SANDBOX_NAME":/workspace/claude-reminder.txt
-  docker exec "$SANDBOX_NAME" chown node:node /workspace/claude-reminder.txt
+  docker cp /tmp/claude-reminder.txt "$SANDBOX_NAME":/review/claude-reminder.txt
+  docker exec "$SANDBOX_NAME" chmod 644 /review/claude-reminder.txt
   cp claude-output/claude-output.json "$first"
-  # The resumed part writes its own debug log; keep the first one apart, as a retry does.
-  docker exec "$SANDBOX_NAME" mv /output/claude-debug.log /output/claude-debug-before-reminder.log 2>/dev/null || true
-  copy_sandbox_output claude-debug-before-reminder.log
+  # The resumed part writes its own debug log; keep the first one apart, the same way a retry does.
+  [ ! -s claude-output/claude-debug.log ] || mv -f claude-output/claude-debug.log claude-output/claude-debug-before-reminder.log
   : > claude-output/claude-debug.log
   echo "Resuming the session once to run them, with ${time_left}s and \$$budget_left left"
   run_claude_attempt "$time_left" "$budget_left" "$session_id" || rc=$?

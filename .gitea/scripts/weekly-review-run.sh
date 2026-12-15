@@ -483,15 +483,16 @@ _budget_left() {
 
 # Copies a regular file out of /output (docker cp works on a stopped sandbox too); a symlink the session planted is dropped before anything reads it.
 _fetch_output() {
-  local tmp
-  # Same filesystem as claude-output/, so the mv is a rename; the subshell's ulimit (500 MB) stops a huge or sparse file from filling the runner's disk.
-  tmp=$(mktemp -d "$PWD/.fetch.XXXXXX") || return 0
-  if (ulimit -f 512000; docker cp "$SANDBOX_NAME":"/output/$1" "$tmp/$1") 2>/dev/null && [ -f "$tmp/$1" ] && [ ! -L "$tmp/$1" ]; then
-    mv -f "$tmp/$1" "claude-output/$1" || true
+  local tmp listing
+  tmp=$(mktemp "$PWD/.fetch.XXXXXX") || return 0
+  # docker cp as a tar stream capped at 500 MB: a planted directory of many or sparse files never lands on the runner's disk,
+  # and only an archive holding exactly one regular file is unpacked, to stdout, so no path or link from it is ever created.
+  docker cp "$SANDBOX_NAME":"/output/$1" - 2>/dev/null | head -c 524288000 > "$tmp" || true
+  listing=$(tar -tvf "$tmp" 2>/dev/null) || listing=""
+  if [ -n "$listing" ] && [ "$(wc -l <<< "$listing")" -eq 1 ] && [[ "$listing" == -* ]]; then
+    tar -xOf "$tmp" > "$tmp.out" 2>/dev/null && mv -f "$tmp.out" "claude-output/$1"
   fi
-  # A planted directory can arrive without read permission, which would make rm fail the step under set -e.
-  chmod -R u+rwx "$tmp" 2>/dev/null || true
-  rm -rf "$tmp" 2>/dev/null || true
+  rm -f "$tmp" "$tmp.out"
   return 0
 }
 
@@ -503,7 +504,8 @@ _stop_leftovers() {
 # Clears the /output paths a writer is about to open: a FIFO left there would block its open() forever, so leftovers are stopped first and the paths removed as root.
 _clear_output() {
   _stop_leftovers
-  docker exec -w /output "$SANDBOX_NAME" rm -rf -- "$@" > /dev/null 2>&1 || true
+  # Time-limited: a session can leave a tree of millions of entries.
+  docker exec -w /output "$SANDBOX_NAME" timeout 120 rm -rf -- "$@" > /dev/null 2>&1 || true
 }
 
 # Job-run git in the sandbox ignores what a session could have written there: global and system config, hooks and fsmonitor (config from the environment outranks the repository's own).
@@ -525,7 +527,7 @@ run_claude_session() {
   _clear_output "$LABEL.json" "$LABEL-debug.log"
   docker exec --user node -w "$WORKDIR" -e CLAUDE_EFFORT "$SANDBOX_NAME" timeout "$LIMIT" bash -c '
     set -euo pipefail
-    claude -p --model "$4" --effort "$CLAUDE_EFFORT" --max-budget-usd "$5" \
+    exec claude -p --model "$4" --effort "$CLAUDE_EFFORT" --max-budget-usd "$5" \
       --debug-file "/output/$1-debug.log" --output-format json --dangerously-skip-permissions --permission-prompts none \
       --disallowedTools "Task" \
       --json-schema "$(cat "$3")" \
