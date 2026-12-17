@@ -209,7 +209,8 @@ jobs:
         run: |
           set -euo pipefail
           git config --global credential.helper '!f(){ echo "username=oauth2"; echo "password=$GITEA_TOKEN"; }; f'
-          git clone "https://$GITEA_HOST/$ORG_NAME/ga-common" --depth=1 --branch "$REF_NAME" .
+          # The PR may live in another organization, so ga-common comes from the repository running this workflow.
+          git clone "https://$GITEA_HOST/$GITHUB_REPOSITORY" --depth=1 --branch "$REF_NAME" .
           # The check-only path needs nothing but the PR diff, so it skips cloning the target repo.
           if [ "$ONLY_CHECK" = "true" ]; then
             mkdir repo

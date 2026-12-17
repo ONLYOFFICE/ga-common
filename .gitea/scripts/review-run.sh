@@ -58,7 +58,7 @@ working_comment_markers() {
   grep -E "^${RETRIED_MARKER_PREFIX}[a-f0-9]+ -->\$" <<< "$tracked_body" | tail -1 || true
 }
 
-_run_url() { echo "https://$GITEA_HOST/${WORKFLOW_REPO:-$ORG_NAME/ga-common}/actions/runs/$GITHUB_RUN_ID"; }
+_run_url() { echo "https://$GITEA_HOST/${WORKFLOW_REPO:-${GITHUB_REPOSITORY:-ONLYOFFICE/ga-common}}/actions/runs/$GITHUB_RUN_ID"; }
 
 fetch_all_comments() {
   # One request: the issue comments endpoint has no page/limit and returns every comment, so a page loop never ends.
