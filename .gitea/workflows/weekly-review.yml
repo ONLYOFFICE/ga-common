@@ -126,7 +126,7 @@ jobs:
         if: steps.prepare.outcome == 'success' && steps.prepare.outputs.skip != 'true'
         env:
           ANTHROPIC_API_KEY: ${{ steps.select_key.outputs.api_key }}
-          # sonnet-5, not 5-5, for the review: /code-review has no recipe of its own for claude-sonnet-5-5 on this CLI (see claude-review.yml).
+          # sonnet-5, not 5-5, for the review: this workflow uses the CLI's built-in /code-review, which has no recipe of its own for claude-sonnet-5-5 on this version and gets a shallower one.
           CLAUDE_MODEL: claude-sonnet-5
           FIX_MODEL: claude-sonnet-5-5
           CLAUDE_CODE_VERSION: ${{ inputs.claude_code_version || '2.1.284' }}

@@ -374,7 +374,9 @@ def build(structured, prev_state, max_state_bytes=None, pr_sha=None):
     counts = {"critical": 0, "medium": 0, "low": 0, "legacy": 0}
     for f in new_open:
         counts[f["severity"]] += 1
-    verdict_blocked = counts["critical"] > 0 or counts["medium"] > 0
+    # An "unsure" medium is shown and counted but does not block: it still needs a human to say whether it is real.
+    verdict_blocked = any(f["severity"] == "critical" or (f["severity"] == "medium" and f["confidence"] != "unsure")
+                          for f in new_open)
 
     sections = []
     for cat_key, cat_title in CATEGORY_ORDER:
@@ -942,6 +944,7 @@ def main_check_english() -> None:
 DEFAULT_PRICES = {
     "claude-sonnet-5": [2.0, 10.0, 2.5, 4.0, 0.2],
     "claude-sonnet-5-5": [2.0, 10.0, 2.5, 4.0, 0.1],
+    "claude-sonnet-5-6": [2.0, 10.0, 2.5, 4.0, 0.1],
     "claude-opus-5-5": [4.0, 20.0, 5.0, 8.0, 0.4],
     "claude-haiku-5-5": [0.1, 0.5, 0.125, 0.2, 0.01],
 }

@@ -12,7 +12,7 @@ on:
         description: 'Claude model'
         required: false
         type: string
-        # sonnet-5, not 5-5: on CLI 2.1.284 claude-sonnet-5-5 has no /code-review recipe of its own and gets a shallower one (measured 2026-09-30).
+        # sonnet-5, not 5-5: claude-sonnet-5-5 missed or underrated medium findings in the 2026-12 A/B test.
         default: claude-sonnet-5
       claude_code_version:
         # Pinned, not 'latest': this workflow ships to every repo in the org at once, and the

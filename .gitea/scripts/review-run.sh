@@ -1201,10 +1201,15 @@ EOF
   docker exec "$SANDBOX_NAME" sh -c 'echo "Running review with model: $CLAUDE_MODEL, effort: $CLAUDE_EFFORT (claude-code $(claude --version || echo unknown))"'
   # --dangerously-skip-permissions refuses to run as root, and docker cp leaves files root-owned - /workspace went to the built-in unprivileged "node" user above, /output goes here.
   docker exec "$SANDBOX_NAME" chown -R node:node /output
-  # Pre-accept the trust dialog for /workspace as the node user - otherwise the CLI ignores the reviewed repo's own .claude/settings.json permissions.allow/additionalDirectories entries and warns about it (moot for permissions.allow under --dangerously-skip-permissions, but additionalDirectories genuinely affects file-tool scope).
+  # Pre-accept the trust dialog for /workspace as the node user. The reviewed repo's own .claude/ stays unused either way: run_claude_attempt passes --setting-sources user.
   echo '{"projects":{"/workspace":{"hasTrustDialogAccepted":true}}}' > /tmp/claude-trust.json
   docker cp /tmp/claude-trust.json "$SANDBOX_NAME":/home/node/.claude.json
   docker exec "$SANDBOX_NAME" chown node:node /home/node/.claude.json
+  # Our own /code-review recipe as a user-level skill, which replaces the CLI's built-in one: that one's depth changes with the CLI version and the model.
+  docker exec --user node "$SANDBOX_NAME" mkdir -p /home/node/.claude
+  docker cp review/skills "$SANDBOX_NAME":/home/node/.claude/skills
+  # Fail here rather than let the session fall back to the built-in recipe unnoticed.
+  docker exec --user node "$SANDBOX_NAME" test -r /home/node/.claude/skills/code-review/SKILL.md || { echo "::error::The review skill is not readable in the sandbox"; return 1; }
 }
 
 # Sorts a failed session into one word that post_review_and_set_status turns into the comment text and alert reason.
@@ -1232,6 +1237,7 @@ classify_review_failure() {
 # resume with /review/claude-reminder.txt as the prompt (ensure_review_skills). Returns the session's exit code.
 run_claude_attempt() {
   local time_limit="$1" budget="$2" resume_session="${3:-}" rc=0
+  # --setting-sources user: a PR's own .claude/ could replace or switch off the review skills; CLAUDE.md is not loaded either, so REVIEW.md tells the session to read it.
   # --max-budget-usd bounds cost, the timeout bounds wall-clock, and --debug-file is uploaded by the next step for post-mortem.
   # --disallowedTools Task: full access is a sandbox-safety call, not a cost one - a spawned subagent
   # starts with a fresh context instead of reusing the cheap cached one, and this trades money for wall-clock
@@ -1253,7 +1259,7 @@ run_claude_attempt() {
     # JSON at all - common.py extract-json caught it, but only after the fact, with no chance to self-correct).
     exec claude -p "${resume_args[@]}" --model "$CLAUDE_MODEL" --effort "$CLAUDE_EFFORT" --max-budget-usd "$CLAUDE_MAX_BUDGET_USD" \
       --debug-file /output/claude-debug.log --output-format json --dangerously-skip-permissions --permission-prompts none \
-      --disallowedTools "Task" \
+      --disallowedTools "Task" --setting-sources user \
       --json-schema "$(cat /review/review-schema.json)" \
       < "$prompt_file" > /output/claude-output.json
   ' &

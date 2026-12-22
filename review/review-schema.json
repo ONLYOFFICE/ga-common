@@ -60,8 +60,8 @@
         "required": ["category", "severity", "confidence", "title", "why"],
         "properties": {
           "category": { "type": "string", "enum": ["security", "code-quality", "performance", "dependencies", "style", "documentation"] },
-          "severity": { "type": "string", "enum": ["critical", "medium", "low", "legacy"], "description": "critical/medium: see verdict rules. low: minor/nice-to-fix. legacy: pre-existing, relevant only because this PR touches the surrounding code." },
-          "confidence": { "type": "string", "enum": ["sure", "likely", "unsure"], "description": "sure = provable from the diff alone. likely = depends on code/runtime behavior outside the diff. unsure = plausible, needs human judgment. Never inflate severity just because confidence is low." },
+          "severity": { "type": "string", "enum": ["critical", "medium", "low", "legacy"], "description": "critical/medium: see verdict rules. low: nothing works wrongly because of it. legacy: pre-existing, relevant only because this PR touches the surrounding code." },
+          "confidence": { "type": "string", "enum": ["sure", "likely", "unsure"], "description": "sure = provable from the diff alone. likely = depends on code/runtime behavior outside the diff. unsure = plausible, needs human judgment. Independent of severity." },
           "title": { "type": "string", "description": "Short issue title." },
           "locations": {
             "type": "array",
