@@ -12,8 +12,8 @@ on:
         description: 'Claude model'
         required: false
         type: string
-        # sonnet-5, not 5-5: claude-sonnet-5-5 missed or underrated medium findings in the 2026-12 A/B test.
-        default: claude-sonnet-5
+        # 5-6 needs a CLI that knows it (2.1.355 does, 2.1.352 does not); not 5-5: that one missed or underrated medium findings in the 2026-12 A/B test.
+        default: claude-sonnet-5-6
       claude_code_version:
         # Pinned, not 'latest': this workflow ships to every repo in the org at once, and the
         # review depends on specific CLI flags (--effort, --max-budget-usd, --json-schema), so a
@@ -23,7 +23,7 @@ on:
         description: 'Claude Code CLI version (exact version, or a dist-tag like "latest" to test)'
         required: false
         type: string
-        default: '2.1.284'
+        default: '2.1.355'
       effort:
         description: 'Reasoning effort level'
         required: false
