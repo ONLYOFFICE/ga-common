@@ -2,6 +2,7 @@
 name: code-review
 description: Review a git range for bugs and cleanup problems. Required in every review session, with the review range as the argument.
 context: fork
+disallowed-tools: StructuredOutput, ReportFindings
 ---
 
 # Code review: eight passes and a self-check
@@ -66,7 +67,8 @@ A bug in unchanged lines counts only when the change exposes it again or was mea
 ## 4. Answer
 
 Order the findings from the most to the least severe, with bugs before cleanup and project rules. Keep at most 10, and cut from the
-end. Answer in plain text with a JSON array, and do not call a findings-reporting tool:
+end. Your last message is the report: plain text with a JSON array. Do not send it through a tool (`StructuredOutput`,
+`ReportFindings`): the caller gets only the text of your last message, and a report sent any other way is lost.
 
 ```json
 [
