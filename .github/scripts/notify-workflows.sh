@@ -13,13 +13,15 @@ BRANCH_PATTERN="^(master|main|release/.+|hotfix/.+|develop)$"
 # Prints "failures in 24h, newest run date, result, newest failed run URL, branches"; "-" marks an empty field.
 # The result is a failure when the latest successful or failed run of any branch active in the last 24 hours
 # failed (of the newest branch when none was active); the URL is given only when every such branch is green again.
+# A repository_dispatch run always reports the default branch, so its branch is the last word of the run name, if that is one.
 # Branches ("f|s branch run-URL" items joined by \x1e, failing first) are listed for a red row or several branches.
 JQ_QUERY='def run_date: .created_at//.started_at//.updated_at//"";
   def failed: .status=="completed" and (.conclusion//""|test("failure|failed|error|startup_failure|timed_out"));
   def decisive: map(select(failed or (.status=="completed" and .conclusion=="success")));
+  def run_branch: (select(.event=="repository_dispatch")|.display_title//""|split(" ")|last//""|select(test($b)))//.head_branch;
   (if type=="object" then .workflow_runs//[] else [] end|if type!="array" then [] else . end) as $r
   |[$r[]?|select((.head_branch//"")|test($b))|select($wf==""
-  or(.path//""|split("@")[0]|(. == $wf or endswith("/"+$wf))))] as $all
+  or(.path//""|split("@")[0]|(. == $wf or endswith("/"+$wf))))|.head_branch=run_branch] as $all
   |($all|map(select(run_date>=$t))|decisive) as $recent
   |(if ($recent|length) > 0 then ($recent|group_by(.head_branch//"")|map(max_by(run_date)))
     else [$all|decisive|max_by(run_date)|select(. != null)] end) as $heads
