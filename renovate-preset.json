@@ -17,6 +17,9 @@
     "before 6am on monday"
   ],
   "minimumReleaseAge": "7 days",
+  "reviewers": [
+    "evgeniy-antonyuk"
+  ],
   "customManagers": [
     {
       "customType": "regex",
