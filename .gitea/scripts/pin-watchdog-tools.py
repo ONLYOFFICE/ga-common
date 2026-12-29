@@ -154,6 +154,10 @@ def run_check(check):
     problems = []
     if "variants" in check:
         pairs, where = pinned(check["variants"], groups=2)
+        found_variants = sorted({variant for variant, _ in pairs})
+        # Without this a variant the regex stops matching would drop out of the check unnoticed, the others still pass
+        if len(found_variants) < check["minVariants"]:
+            problems.append(f"{check['name']}: found only {', '.join(found_variants)} in {where}, expected at least {check['minVariants']} variants")
         for variant, value in pairs:
             url = check["urlTemplate"].format(variant=variant)
             found, _ = check_gpg(dict(check, name=f"{check['name']} {variant}"), [value], [url], where)

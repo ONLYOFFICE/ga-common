@@ -1,5 +1,5 @@
 {
-  "description": "Signing keys and moving downloads the repositories pin; pin-watchdog-tools.py reads each expected value from the pinning file on the branch Renovate targets, so nothing here repeats a pin. A 'variants' entry has a regex with two groups (variant, value) and a URL template with {variant}.",
+  "description": "Signing keys and moving downloads the repositories pin; pin-watchdog-tools.py reads each expected value from the pinning file on the branch Renovate targets, so nothing here repeats a pin. A 'variants' entry has a regex with two groups (variant, value), a URL template with {variant}, and 'minVariants', how many the regex must find.",
   "expiryWarningDays": 60,
   "checks": [
     {
@@ -21,31 +21,38 @@
       "pins": [{"repository": "ONLYOFFICE/DocSpace-buildtools", "file": "install/OneClickInstall/install-Debian/install-preq.sh", "regex": "MICROSOFT_KEY_FINGERPRINTS=\"([0-9A-F ]+)\""}]
     },
     {
-      "name": "OpenResty repository key",
+      "name": "OpenResty repository key (Apps installer)",
+      "kind": "gpg",
+      "urlTemplate": "https://openresty.org/package/{variant}",
+      "minVariants": 2,
+      "variants": {"repository": "ONLYOFFICE/DocSpace-buildtools", "file": "install/OneClickInstall/install-Debian/install-preq.sh", "regex": "OPENRESTY_KEY=\"([A-Za-z0-9._-]+\\.gpg)\"; OPENRESTY_KEY_FINGERPRINT=\"([0-9A-F]{40})\""}
+    },
+    {
+      "name": "OpenResty repository key (Apps Docker image)",
       "kind": "gpg",
       "urls": ["https://openresty.org/package/pubkey.gpg"],
-      "pins": [
-        {"repository": "ONLYOFFICE/DocSpace-buildtools", "file": "install/OneClickInstall/install-Debian/install-preq.sh", "regex": "openresty\\.gpg[^\\n]*\" = \"([0-9A-F]{40})\""},
-        {"repository": "ONLYOFFICE/DocSpace-buildtools", "file": "install/docker/build/Dockerfile", "regex": "openresty\\.gpg[^\\n]*\" = \"([0-9A-F]{40})\""}
-      ]
+      "pins": [{"repository": "ONLYOFFICE/DocSpace-buildtools", "file": "install/docker/build/Dockerfile", "regex": "openresty\\.gpg[^\\n]*\" = \"([0-9A-F]{40})\""}]
     },
     {
       "name": "EPEL key (Apps installer)",
       "kind": "gpg",
       "urlTemplate": "https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-{variant}",
+      "minVariants": 3,
       "variants": {"repository": "ONLYOFFICE/DocSpace-buildtools", "file": "install/OneClickInstall/install-RedHat/install-preq.sh", "regex": "\\[([0-9]+)\\]=\"([0-9A-F]{40})\""}
     },
     {
       "name": "EPEL key (Docs installer, RedHat)",
       "kind": "gpg",
       "urlTemplate": "https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-{variant}",
+      "minVariants": 4,
       "variants": {"repository": "ONLYOFFICE/OneClickInstall-Docs", "file": "install-RedHat/install-preq.sh", "regex": "([0-9]+)\\) EPEL_KEY_FINGERPRINT=\"([0-9A-F]{40})\""}
     },
     {
       "name": "EPEL key (Docs installer, Docker)",
       "kind": "gpg",
       "urlTemplate": "https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-{variant}",
-      "variants": {"repository": "ONLYOFFICE/OneClickInstall-Docs", "file": "install.sh", "regex": "([0-9]+)\\) EPEL_KEY_FINGERPRINT=\"([0-9A-F]{40})\""}
+      "minVariants": 4,
+      "variants": {"repository": "ONLYOFFICE/OneClickInstall-Docs", "file": "common/docker.sh", "regex": "([0-9]+)\\) EPEL_KEY_FINGERPRINT=\"([0-9A-F]{40})\""}
     },
     {
       "name": "RPM Fusion free key (RHEL 8, the only release the Apps installer adds it on)",
