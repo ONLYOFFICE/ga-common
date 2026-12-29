@@ -16,7 +16,6 @@
   "schedule": [
     "before 6am on monday"
   ],
-  "minimumReleaseAge": "7 days",
   "reviewers": [
     "evgeniy-antonyuk"
   ],
@@ -133,6 +132,13 @@
   ],
   "packageRules": [
     {
+      "description": "A version is proposed only once it is a week old; set here and not at the top, so that a later rule can lift it, and matched by manager, because lock file maintenance has no package name to match",
+      "matchManagers": [
+        "*"
+      ],
+      "minimumReleaseAge": "7 days"
+    },
+    {
       "matchManagers": [
         "github-actions"
       ],
@@ -148,6 +154,16 @@
         "docker"
       ],
       "groupName": "pinned images"
+    },
+    {
+      "description": "docspace-mcp is our own image, so its releases, and a tag pushed again, are proposed without the week of waiting; must stay after the rule that sets it, a later rule wins",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "onlyoffice/docspace-mcp"
+      ],
+      "minimumReleaseAge": null
     },
     {
       "description": "Downloads pinned by version and SHA-256: after the version bump, pin-checksums.mjs (copied into the Renovate container by the workflow) puts the new files' checksums in place of the old ones",
